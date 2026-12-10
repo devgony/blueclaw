@@ -12,6 +12,9 @@ type Samples = HashMap<String, HashMap<Source, Vec<Sample>>>;
 pub struct History {
     path: PathBuf,
     samples: Samples,
+    /// The file ends in the middle of a line: the next line must start on a
+    /// new one.
+    unterminated: bool,
 }
 
 /// `at <tab> device <tab> source <tab> raw`.
@@ -20,8 +23,8 @@ fn parse(line: &str) -> Option<(&str, Source, Sample)> {
     let at = fields.next()?.parse().ok()?;
     let device = fields.next()?;
     let source = fields.next()?.parse().ok()?;
-    let raw = fields.next()?.parse().ok()?;
-    fields.next().is_none().then_some((device, source, Sample { at, raw }))
+    let raw: u8 = fields.next()?.parse().ok()?;
+    (raw <= 100 && fields.next().is_none()).then_some((device, source, Sample { at, raw }))
 }
 
 fn push(samples: &mut Samples, device: &str, source: Source, sample: Sample) {
@@ -35,18 +38,20 @@ fn push(samples: &mut Samples, device: &str, source: Source, sample: Sample) {
 
 impl History {
     /// Reads the log at `path`; a log that does not exist yet is empty. Lines
-    /// that do not parse (a write cut short, a hand edit) are skipped.
+    /// that do not parse (a write cut short, a hand edit, stray bytes) are
+    /// skipped.
     pub fn load(path: PathBuf) -> io::Result<Self> {
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
         let mut samples = Samples::new();
-        for (device, source, sample) in text.lines().filter_map(parse) {
+        for (device, source, sample) in String::from_utf8_lossy(&bytes).lines().filter_map(parse) {
             push(&mut samples, device, source, sample);
         }
-        Ok(Self { path, samples })
+        let unterminated = bytes.last().is_some_and(|&last| last != b'\n');
+        Ok(Self { path, samples, unterminated })
     }
 
     /// Readings of one half, oldest first.
@@ -67,6 +72,9 @@ impl History {
             fs::create_dir_all(directory)?;
         }
         let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        if std::mem::take(&mut self.unterminated) {
+            writeln!(file)?;
+        }
         writeln!(file, "{}\t{device}\t{source}\t{}", sample.at, sample.raw)?;
         push(&mut self.samples, device, source, sample);
         Ok(true)
@@ -116,11 +124,30 @@ mod tests {
     fn damaged_lines_are_skipped() {
         let path = scratch("damaged");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "5\tkbd\tcentral\t70\ngarbage\n6\tkbd\tleft\t60\n7\tkbd\tcentral\t69\textra\n8\tkbd\tcentral\t6").unwrap();
+        let mut log = b"5\tkbd\tcentral\t70\ngarbage\n6\tkbd\tleft\t60\n7\tkbd\tcentral\t69\textra\n".to_vec();
+        // Not UTF-8, and a percentage no keyboard can report.
+        log.extend_from_slice(b"\xff\xfe\n9\tkbd\tcentral\t254\n8\tkbd\tcentral\t6\n");
+        fs::write(&path, log).unwrap();
         let history = History::load(path).unwrap();
         assert_eq!(
             history.samples("kbd", Source::Central),
             [Sample { at: 5, raw: 70 }, Sample { at: 8, raw: 6 }]
+        );
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_swallow_the_next_reading() {
+        let path = scratch("cut");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "5\tkbd\tcentral\t70\n6\tkbd\tcent").unwrap();
+        let mut history = History::load(path.clone()).unwrap();
+        assert!(history.record("kbd", Source::Central, Sample { at: 7, raw: 69 }).unwrap());
+        assert!(history.record("kbd", Source::Central, Sample { at: 8, raw: 68 }).unwrap());
+
+        let reloaded = History::load(path).unwrap();
+        assert_eq!(
+            reloaded.samples("kbd", Source::Central),
+            [Sample { at: 5, raw: 70 }, Sample { at: 7, raw: 69 }, Sample { at: 8, raw: 68 }]
         );
     }
 }
