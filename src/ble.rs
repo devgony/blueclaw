@@ -133,6 +133,33 @@ fn forward(
     });
 }
 
+/// Reports the firmware module's state now and as it changes, if the
+/// keyboard has the module.
+async fn follow_module(
+    device: &Device,
+    id: &str,
+    sink: &Sink,
+    tasks: &mut JoinSet<()>,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<()> {
+    let (state, host_profile) = module_characteristics(device).await?;
+    if let Some(characteristic) = host_profile {
+        let profile = module::host_profile(&characteristic.read().await?);
+        sink(Event::HostProfile { id: id.to_owned(), profile });
+    }
+    if let Some(characteristic) = state {
+        let event = {
+            let id = id.to_owned();
+            move |value: &[u8]| Some(Event::Module { id: id.clone(), state: module::State::decode(value) })
+        };
+        if let Some(event) = event(&characteristic.read().await?) {
+            sink(event);
+        }
+        forward(tasks, characteristic, events.clone(), event);
+    }
+    Ok(())
+}
+
 /// Reports one keyboard's state until it disconnects.
 async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<()> {
     adapter.connect_device(device).await?;
@@ -154,20 +181,10 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<()> {
         forward(&mut tasks, characteristic, events.clone(), event);
     }
 
-    let (state, host_profile) = module_characteristics(device).await?;
-    if let Some(characteristic) = host_profile {
-        let profile = module::host_profile(&characteristic.read().await?);
-        sink(Event::HostProfile { id: id.clone(), profile });
-    }
-    if let Some(characteristic) = state {
-        let event = {
-            let id = id.clone();
-            move |value: &[u8]| Some(Event::Module { id: id.clone(), state: module::State::decode(value) })
-        };
-        if let Some(event) = event(&characteristic.read().await?) {
-            sink(event);
-        }
-        forward(&mut tasks, characteristic, events.clone(), event);
+    // The module is an extra: a keyboard whose module cannot be read still
+    // shows its batteries.
+    if let Err(error) = follow_module(device, &id, sink, &mut tasks, &events).await {
+        eprintln!("blueclaw: {id}: cannot read the firmware module: {error}");
     }
     drop(events);
 
