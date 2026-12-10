@@ -1,8 +1,11 @@
-//! Writes a contact sheet of the tray icon in its states and sizes, on a
-//! light and a dark background:
+//! Draws the crab outside the tray.
+//!
+//! A contact sheet of the tray icon in its states and sizes, on a light and a
+//! dark background, and the application icon:
 //!
 //! ```sh
-//! cargo run --example icons -- sheet.png
+//! cargo run --example icons -- sheet sheet.png
+//! cargo run --example icons -- app assets/icon.png 512
 //! ```
 
 use blueclaw::icon::{Body, Claw, Icon, render};
@@ -34,8 +37,7 @@ fn states() -> Vec<Icon> {
     ]
 }
 
-fn main() {
-    let path = std::env::args().nth(1).expect("usage: icons <sheet.png>");
+fn sheet(path: &str) {
     let states = states();
     let columns = (SIZES.len() * BACKGROUNDS.len()) as u32;
     let (width, height) = (columns * CELL, states.len() as u32 * CELL);
@@ -76,4 +78,31 @@ fn main() {
     let sheet = Pixmap::from_vec(sheet, size).expect("the sheet buffer matches its size");
     sheet.save_png(&path).expect("the sheet can be written");
     println!("wrote {path}");
+}
+
+/// The crab with both claws full, on a transparent background.
+fn app_icon(path: &str, size: u32) {
+    let full = Claw::Level { percent: 100, charging: false };
+    let crab = Icon { left: full, right: full, body: Body::Normal, layer: None };
+    let mut pixels = render(&crab, size);
+    // `render` gives straight alpha; the PNG encoder expects premultiplied.
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = (u32::from(*channel) * alpha / 255) as u8;
+        }
+    }
+    let size = IntSize::from_wh(size, size).expect("the icon size is not zero");
+    let icon = Pixmap::from_vec(pixels, size).expect("the icon buffer matches its size");
+    icon.save_png(path).expect("the icon can be written");
+    println!("wrote {path}");
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["sheet", path] => sheet(path),
+        ["app", path, size] => app_icon(path, size.parse().expect("the size is a number of pixels")),
+        _ => panic!("usage: icons sheet <png> | icons app <png> <size>"),
+    }
 }
