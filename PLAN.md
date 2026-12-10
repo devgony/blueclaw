@@ -14,6 +14,9 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 - 트레이 메뉴: 좌우 정확한 %, 이 호스트와의 연결 여부, 키보드 선택, 로그인 시 실행, 종료
 - 반대쪽 잔량이 안 보일 때 펌웨어 설정 안내
 - 선택 펌웨어 모듈을 넣은 키보드: 아이콘에 레이어 번호, 메뉴에 프로파일 번호, 입력이 다른 기기로 가는 중인지 표시
+- 보정된 실제 잔량: ZMK가 보내는 값을 LiPo 방전 곡선으로 보정해 표시
+- 남은 일수 추정과 마지막 충전 후 경과일
+- 충전 중 표시
 
 제외:
 
@@ -45,6 +48,8 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 | 아이콘 렌더링 | `tiny-skia` | 잔량에 따라 비트맵을 런타임에 생성 |
 | 번들링 | [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) | `cargo build`는 실행 파일만 만든다. macOS `.app`/`.dmg`와 Windows 설치 파일(NSIS)을 만들어 준다 |
 | 로그인 시 실행 | `auto-launch` | macOS와 Windows 공통 |
+| 설정 파일 | `serde` + `toml` | 키보드별 설정을 사람이 고칠 수 있는 파일로 저장 |
+| 설정·기록 경로 | `dirs` | OS별 앱 데이터 폴더 |
 
 검토 후 제외한 것:
 
@@ -61,6 +66,8 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 - macOS는 Bluetooth를 쓰는 프로세스에 `NSBluetoothAlwaysUsageDescription`을 요구한다. 배포물은 이 키가 든 `.app` 번들이어야 한다. 개발 중에는 Bluetooth 권한을 받은 터미널 앱에서 실행하면 번들 없이 동작한다 ([btleplug README](https://github.com/deviceplug/btleplug#macos)).
 - stock ZMK는 레이어와 프로파일을 호스트에 알리지 않는다. 레이어 전환은 키보드 MCU 안에서만 일어나고, ZMK Studio RPC에도 해당 조회가 없다 ([zmk-studio-messages](https://github.com/zmkfirmware/zmk-studio-messages/tree/main/proto/zmk)).
 - 모듈에서 쓸 값은 ZMK 내부 API에 있다: `zmk_keymap_highest_layer_active()` ([keymap.h](https://github.com/zmkfirmware/zmk/blob/main/app/include/zmk/keymap.h)), `zmk_ble_active_profile_index()`와 `zmk_ble_profile_index()` ([ble.h](https://github.com/zmkfirmware/zmk/blob/main/app/include/zmk/ble.h)).
+- ZMK가 보내는 %는 전압의 직선 환산값이다: `mv * 2 / 15 - 459`, 3450mV 이하는 0, 4200mV 이상은 100 ([battery_common.c](https://github.com/zmkfirmware/zmk/blob/main/app/module/drivers/sensor/battery/battery_common.c)). 이 범위 밖의 전압은 되돌릴 수 없다.
+- LiPo 곡선은 Maxim/ADI AN4189 표 1(60분 휴지 후 개방 전압)을 쓴다. 값은 [battery-percent](https://github.com/AlixANNERAUD/battery-percent/blob/main/src/battery_percent.c)에 정리된 표를 따른다.
 
 ## 구조
 
@@ -78,6 +85,8 @@ flowchart LR
 src/main.rs     winit 루프, 트레이, 메뉴
 src/ble.rs      연결된 키보드 탐색, 잔량 읽기, notify 구독
 src/icon.rs     render(state, px) -> RGBA 순수 함수
+src/battery.rs  보정, 남은 일수 추정, 충전 감지 (순수 함수)
+src/history.rs  잔량 기록 파일
 src/config.rs   키보드별 설정
 assets/         꽃게 원화
 zephyr/module.yml   ZMK 모듈 선언, firmware/를 가리킨다
@@ -86,6 +95,18 @@ firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
 
 - ble 스레드는 상태가 바뀔 때만 main 스레드로 이벤트를 보낸다.
 - main 스레드는 표시 상태가 실제로 달라졌을 때만 아이콘을 다시 그린다.
+
+## 잔량 모델
+
+ZMK가 보내는 값은 전압의 직선 환산이라 방전 끝 무렵에 실제보다 높게 나온다. 예를 들어 ZMK의 40%는 약 3.74V이고, LiPo 곡선에서는 약 20%다.
+
+- **보정:** 받은 %를 전압으로 되돌리고(`mv = (pct + 459) × 7.5`), LiPo 곡선으로 잔량을 구한 뒤, 0%를 보드가 실제로 끊기는 전압에 맞춰 다시 편다.
+  - 0% 전압은 키보드별 설정이고 기본값은 3600mV다. Totem 한쪽이 3.61~3.64V에서 끊기기 시작했다는 보고 하나에 근거한 값이다 ([zmk-next-battery](https://github.com/rleyvasal/zmk-next-battery)).
+  - ZMK가 100을 보내면 100%로 본다. 0을 보내면 중앙 반쪽은 0%, 주변부 반쪽은 "아직 못 받음"으로 본다.
+  - 연료 게이지가 달린 보드를 위해 키보드별로 끌 수 있다.
+- **남은 일수:** 마지막 충전이 끝난 뒤의 기록에서 하루 평균 소모량을 구해 남은 잔량을 나눈다. 기록이 24시간 이상이고 3% 이상 줄었을 때만 표시한다.
+- **충전 감지:** 받은 %가 최근 최저값보다 3 이상 오르면 충전 중으로 본다. 충전 중 최고값보다 2 이상 내려가면 충전이 끝난 것으로 본다. 이미 100% 근처면 감지하지 못한다.
+- **기록:** 값이 바뀔 때마다 시각, 키보드, 반쪽, 받은 %를 로컬 파일에 덧붙인다. 그래프는 그리지 않는다.
 
 ## 펌웨어 모듈 (선택)
 
@@ -98,18 +119,20 @@ firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
 
 | characteristic | 속성 | 내용 |
 |---|---|---|
-| `state` | read, notify | 가장 높은 활성 레이어 번호, 활성 프로파일 번호 |
+| `state` | read, notify | 형식 버전, 출력 경로(없음/USB/BLE), 활성 프로파일 번호, 가장 높은 활성 레이어 번호 (각 1바이트) |
 | `host_profile` | read | 이 값을 읽는 호스트의 프로파일 번호 |
 
-- 레이어는 `zmk_layer_state_changed`, 프로파일은 `zmk_ble_active_profile_changed` 이벤트로 갱신한다.
-- 레이어 변화는 활성 프로파일의 호스트에만, 프로파일 변화는 연결된 모든 호스트에 notify한다.
-- 앱은 활성 프로파일 번호와 `host_profile`이 같으면 "이 기기로 입력 중"으로 본다.
+- 출력 경로와 프로파일은 ZMK가 선택한 endpoint에서 가져온다(`zmk_endpoint_get_selected()`, `zmk_endpoint_changed` 이벤트). 중앙 반쪽을 USB로 꽂으면 활성 BLE 프로파일은 그대로인데 입력은 USB로 가기 때문이다.
+- 레이어는 `zmk_layer_state_changed` 이벤트로 갱신한다.
+- 레이어 변화는 입력을 받는 호스트에만, endpoint 변화는 연결된 모든 호스트에 notify한다.
+- 앱은 출력 경로가 BLE이고 프로파일 번호가 `host_profile`과 같을 때만 "이 기기로 입력 중"으로 본다.
+- 앱은 모르는 형식 버전을 받으면 레이어와 프로파일 표시를 끄고 잔량만 보여준다.
 
 ## 아이콘 규칙
 
-- 집게발 채움 높이가 해당 반쪽의 잔량이다.
+- 집게발 채움 높이가 해당 반쪽의 보정된 잔량이다.
 - Windows 100% 배율에서 아이콘은 16×16px이라 집게발 높이가 6px 안팎이다. 채움은 5~6단계로만 표현한다.
-- 20% 이하인 집게발은 색을 바꾼다.
+- 20% 이하인 집게발은 빨간색으로, 충전 중인 집게발은 초록색으로 채운다.
 - 잔량을 받지 못한 반쪽은 윤곽선만 그린다.
 - 키보드가 연결되어 있지 않으면 전체를 회색으로 그린다.
 - 정확한 %는 툴팁과 메뉴에 둔다.
@@ -118,6 +141,7 @@ firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
 - 모듈이 있고 이 기기로 입력 중이면, 기본 레이어가 아닐 때 등딱지에 레이어 번호를 그린다.
 - 모듈이 있고 입력이 다른 기기로 가는 중이면 몸통을 흐리게 그리고 번호는 그리지 않는다.
 - 프로파일 번호는 메뉴에만 둔다.
+- 출력 경로가 USB면 몸통을 흐리게 하지 않고 번호도 그리지 않는다. 메뉴에 "USB로 출력 중"이라고 적는다.
 
 ## 단계
 
@@ -127,21 +151,24 @@ firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
    - 안 보이면 호스트가 예전 서비스 목록을 캐시한 것일 수 있다. 호스트에서 키보드를 제거하고 `&bt BT_CLR` 후 다시 페어링한 다음 확인한다.
 2. **BLE 스파이크 (CLI)**
    - `bluest`로 연결된 키보드를 찾아 좌우 %를 출력한다.
-   - macOS에서는 번들 없이 터미널에서 실행한다. 시스템 설정 → 개인정보 보호 및 보안 → Bluetooth에서 쓰는 터미널 앱을 허용해 둔다. 6단계 패키징에 의존하지 않는다.
+   - macOS에서는 번들 없이 터미널에서 실행한다. 시스템 설정 → 개인정보 보호 및 보안 → Bluetooth에서 쓰는 터미널 앱을 허용해 둔다. 7단계 패키징에 의존하지 않는다.
    - 터미널 권한으로 안 되면 `build.rs`에서 링커 인자 `-sectcreate __TEXT __info_plist`로 `Info.plist`를 바이너리에 넣는 방법을 시도한다(미확인).
    - 완료 기준: macOS와 Windows 양쪽에서 좌우 값이 나오고, 잔량 변화가 notify로 들어온다.
    - 가장 큰 리스크라서 먼저 한다.
-3. **아이콘 렌더러**
+3. **잔량 모델**
+   - 보정, 남은 일수 추정, 충전 감지를 순수 함수로 구현하고 기록 파일을 붙인다.
+   - 완료 기준: 단위 테스트 통과. 실제 키보드에 충전기를 꽂고 뽑아 충전 감지 임계값을 확인한다.
+4. **아이콘 렌더러**
    - `render(state, px)`를 구현한다.
    - 완료 기준: 16, 32, 36px PNG 스냅샷 테스트 통과.
-4. **트레이 셸**
+5. **트레이 셸**
    - `winit` + `tray-icon` + 메뉴를 붙이고 ble 스레드와 연결한다.
    - 완료 기준: 실제 키보드 잔량이 양쪽 OS 트레이에 반영된다.
-5. **선택 모듈**
+6. **선택 모듈**
    - `firmware/`에 ZMK 모듈을 만들고, 앱은 해당 서비스가 있을 때만 구독한다.
    - 완료 기준: 레이어를 바꾸면 아이콘 숫자가 바뀌고, `&bt BT_SEL`로 프로파일을 바꾸면 메뉴와 아이콘이 바뀐다. 모듈 없는 펌웨어에서는 잔량만 표시된다.
    - 플래시 후 서비스가 안 보이면 1단계처럼 다시 페어링한 다음 확인한다.
-6. **패키징**
+7. **패키징**
    - macOS `.app`(`NSBluetoothAlwaysUsageDescription`, `LSUIElement`), Windows 실행 파일(콘솔 창 없음), 로그인 시 실행, GitHub Actions 릴리스.
    - 완료 기준: 릴리스 산출물을 새로 설치해 권한 요청부터 트레이 표시까지 동작한다.
 
@@ -154,4 +181,6 @@ firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
 - **펌웨어 설정 장벽:** 주변부 잔량은 `.conf` 두 줄이 필요하다. 설정 전에도 중앙 반쪽 집게발은 채워지게 하고, 메뉴에서 설정 방법을 안내한다.
 - **모듈 유지보수:** ZMK 내부 API가 바뀌면 모듈 빌드가 깨진다. 2026년 2월에도 endpoint 함수 이름이 바뀌었다 ([zmk-layer-hud 문서](https://github.com/rafaelromao/zmk-layer-hud/blob/main/docs/zmk-setup.md)). ZMK `main` 기준으로 맞추고 CI에서 모듈을 빌드한다.
 - **레이어 숫자 깜빡임:** hold 레이어는 누르는 동안만 숫자가 바뀐다. 거슬리면 메뉴에서 끌 수 있게 한다.
-- **16px에서 숫자:** 등딱지에 3×5px 숫자가 들어가야 한다. 3단계 스냅샷에서 확인한다.
+- **16px에서 숫자:** 등딱지에 3×5px 숫자가 들어가야 한다. 4단계 스냅샷에서 확인한다.
+- **보정 곡선의 정확도:** 곡선은 휴지 상태 전압 기준이고 셀마다 다르다. 사용 중에는 전압이 내려앉아 실제보다 낮게 나올 수 있다. 키보드별로 보정을 끄거나 0% 전압을 바꿀 수 있게 한다.
+- **충전 감지:** 전압 상승으로 추정하는 방식이고 실제 키보드에서 확인하지 않았다.
