@@ -2,7 +2,7 @@
 
 ## 목표
 
-ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리 잔량을, 파란 꽃게 트레이 아이콘의 좌우 집게발이 채워진 정도로 보여주는 상주 앱.
+ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리 잔량을, 파란 꽃게 트레이 아이콘의 좌우 집게발이 채워진 정도로 보여주는 상주 앱. 선택 펌웨어 모듈을 넣으면 현재 레이어와 Bluetooth 프로파일도 보여준다.
 
 대상 OS는 macOS와 Windows.
 
@@ -13,10 +13,10 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 - 좌우 반쪽 배터리 잔량을 집게발 채움으로 표시
 - 트레이 메뉴: 좌우 정확한 %, 이 호스트와의 연결 여부, 키보드 선택, 로그인 시 실행, 종료
 - 반대쪽 잔량이 안 보일 때 펌웨어 설정 안내
+- 선택 펌웨어 모듈을 넣은 키보드: 아이콘에 레이어 번호, 메뉴에 프로파일 번호, 입력이 다른 기기로 가는 중인지 표시
 
 제외:
 
-- 레이어 번호, Bluetooth 프로파일 번호 ([제외한 기능](#제외한-기능) 참고)
 - 창 UI, 잔량 히스토리 그래프
 - Linux
 - USB로만 연결된 키보드
@@ -24,7 +24,7 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 ## 전제
 
 - 키보드 펌웨어는 ZMK이고, 호스트와 Bluetooth로 연결되어 있다.
-- 앱은 stock ZMK만으로 동작한다. 사용자에게 펌웨어 모듈 추가를 요구하지 않는다.
+- 잔량 표시는 stock ZMK만으로 동작한다. 레이어와 프로파일 표시는 [선택 모듈](#펌웨어-모듈-선택)을 넣은 키보드에서만 동작한다.
 - 중앙(central) 반쪽 잔량은 BLE 빌드 기본값으로 노출된다.
 - 주변부(peripheral) 반쪽 잔량은 사용자가 `.conf`에 아래 두 줄을 넣고 재플래시해야 노출된다 ([ZMK 문서](https://zmk.dev/docs/config/battery)).
 
@@ -43,7 +43,7 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 | BLE | [`bluest`](https://docs.rs/bluest/latest/bluest/struct.Adapter.html) | OS에 이미 연결된 기기를 스캔 없이 가져온다 |
 | 비동기 런타임 | `tokio` (BLE 스레드 전용) | `bluest`가 async API |
 | 아이콘 렌더링 | `tiny-skia` | 잔량에 따라 비트맵을 런타임에 생성 |
-| 번들링 | `cargo-packager` | macOS `.app`, Windows 설치 파일 |
+| 번들링 | [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) | `cargo build`는 실행 파일만 만든다. macOS `.app`/`.dmg`와 Windows 설치 파일(NSIS)을 만들어 준다 |
 | 로그인 시 실행 | `auto-launch` | macOS와 Windows 공통 |
 
 검토 후 제외한 것:
@@ -59,6 +59,8 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 - 잔량은 notify로 온다. 최초 1회 읽고 이후에는 구독만 하며, 폴링하지 않는다.
 - ZMK는 여러 호스트에 동시에 연결된 상태로 남고, 활성 프로파일의 호스트만 키 입력을 받는다 ([ZMK 문서](https://zmk.dev/docs/features/bluetooth)). 그래서 다른 호스트로 입력 중이어도 잔량은 읽을 수 있다.
 - macOS는 Bluetooth를 쓰는 프로세스에 `NSBluetoothAlwaysUsageDescription`을 요구한다. 배포물은 이 키가 든 `.app` 번들이어야 한다. 개발 중에는 Bluetooth 권한을 받은 터미널 앱에서 실행하면 번들 없이 동작한다 ([btleplug README](https://github.com/deviceplug/btleplug#macos)).
+- stock ZMK는 레이어와 프로파일을 호스트에 알리지 않는다. 레이어 전환은 키보드 MCU 안에서만 일어나고, ZMK Studio RPC에도 해당 조회가 없다 ([zmk-studio-messages](https://github.com/zmkfirmware/zmk-studio-messages/tree/main/proto/zmk)).
+- 모듈에서 쓸 값은 ZMK 내부 API에 있다: `zmk_keymap_highest_layer_active()` ([keymap.h](https://github.com/zmkfirmware/zmk/blob/main/app/include/zmk/keymap.h)), `zmk_ble_active_profile_index()`와 `zmk_ble_profile_index()` ([ble.h](https://github.com/zmkfirmware/zmk/blob/main/app/include/zmk/ble.h)).
 
 ## 구조
 
@@ -66,6 +68,7 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 flowchart LR
   P[주변부 반쪽] -->|split BLE| C[중앙 반쪽]
   C -->|Battery Service x2, notify| B[ble 스레드: bluest + tokio]
+  C -.->|선택 모듈: 레이어, 프로파일 notify| B
   B -->|EventLoopProxy| M[main 스레드: winit]
   M --> R[icon::render]
   R --> T[tray-icon + 메뉴]
@@ -77,10 +80,30 @@ src/ble.rs      연결된 키보드 탐색, 잔량 읽기, notify 구독
 src/icon.rs     render(state, px) -> RGBA 순수 함수
 src/config.rs   키보드별 설정
 assets/         꽃게 원화
+zephyr/module.yml   ZMK 모듈 선언, firmware/를 가리킨다
+firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
 ```
 
 - ble 스레드는 상태가 바뀔 때만 main 스레드로 이벤트를 보낸다.
 - main 스레드는 표시 상태가 실제로 달라졌을 때만 아이콘을 다시 그린다.
+
+## 펌웨어 모듈 (선택)
+
+레이어와 프로파일을 보려는 사용자만 넣는다. 모듈이 없는 키보드에서는 잔량만 표시한다.
+
+- 모듈은 이 저장소에 함께 둔다. 루트의 `zephyr/module.yml`이 `firmware/`를 가리킨다.
+- 사용자가 할 일: `config/west.yml`에 이 저장소를 추가하고 `.conf`에 `CONFIG_ZMK_BLUECLAW=y` 한 줄을 넣는다. 이 옵션이 잔량 설정 두 줄도 함께 켜게 한다(Kconfig `imply`, 구현 때 확인).
+- 중앙 반쪽 펌웨어에만 들어간다.
+- 커스텀 GATT 서비스 하나를 노출한다. 본딩된 호스트의 암호화된 연결에서만 읽을 수 있다.
+
+| characteristic | 속성 | 내용 |
+|---|---|---|
+| `state` | read, notify | 가장 높은 활성 레이어 번호, 활성 프로파일 번호 |
+| `host_profile` | read | 이 값을 읽는 호스트의 프로파일 번호 |
+
+- 레이어는 `zmk_layer_state_changed`, 프로파일은 `zmk_ble_active_profile_changed` 이벤트로 갱신한다.
+- 레이어 변화는 활성 프로파일의 호스트에만, 프로파일 변화는 연결된 모든 호스트에 notify한다.
+- 앱은 활성 프로파일 번호와 `host_profile`이 같으면 "이 기기로 입력 중"으로 본다.
 
 ## 아이콘 규칙
 
@@ -92,6 +115,9 @@ assets/         꽃게 원화
 - 정확한 %는 툴팁과 메뉴에 둔다.
 - 어느 반쪽이 중앙인지는 키보드별 설정으로 받는다. `"Peripheral 0"`이 붙은 값이 반대쪽 집게발이다.
 - 키보드 두 대가 동시에 연결되면 최근에 notify가 온 쪽을 표시하고, 메뉴에서 고정할 수 있다.
+- 모듈이 있고 이 기기로 입력 중이면, 기본 레이어가 아닐 때 등딱지에 레이어 번호를 그린다.
+- 모듈이 있고 입력이 다른 기기로 가는 중이면 몸통을 흐리게 그리고 번호는 그리지 않는다.
+- 프로파일 번호는 메뉴에만 둔다.
 
 ## 단계
 
@@ -101,7 +127,7 @@ assets/         꽃게 원화
    - 안 보이면 호스트가 예전 서비스 목록을 캐시한 것일 수 있다. 호스트에서 키보드를 제거하고 `&bt BT_CLR` 후 다시 페어링한 다음 확인한다.
 2. **BLE 스파이크 (CLI)**
    - `bluest`로 연결된 키보드를 찾아 좌우 %를 출력한다.
-   - macOS에서는 번들 없이 터미널에서 실행한다. 시스템 설정 → 개인정보 보호 및 보안 → Bluetooth에서 쓰는 터미널 앱을 허용해 둔다. 5단계 패키징에 의존하지 않는다.
+   - macOS에서는 번들 없이 터미널에서 실행한다. 시스템 설정 → 개인정보 보호 및 보안 → Bluetooth에서 쓰는 터미널 앱을 허용해 둔다. 6단계 패키징에 의존하지 않는다.
    - 터미널 권한으로 안 되면 `build.rs`에서 링커 인자 `-sectcreate __TEXT __info_plist`로 `Info.plist`를 바이너리에 넣는 방법을 시도한다(미확인).
    - 완료 기준: macOS와 Windows 양쪽에서 좌우 값이 나오고, 잔량 변화가 notify로 들어온다.
    - 가장 큰 리스크라서 먼저 한다.
@@ -111,7 +137,11 @@ assets/         꽃게 원화
 4. **트레이 셸**
    - `winit` + `tray-icon` + 메뉴를 붙이고 ble 스레드와 연결한다.
    - 완료 기준: 실제 키보드 잔량이 양쪽 OS 트레이에 반영된다.
-5. **패키징**
+5. **선택 모듈**
+   - `firmware/`에 ZMK 모듈을 만들고, 앱은 해당 서비스가 있을 때만 구독한다.
+   - 완료 기준: 레이어를 바꾸면 아이콘 숫자가 바뀌고, `&bt BT_SEL`로 프로파일을 바꾸면 메뉴와 아이콘이 바뀐다. 모듈 없는 펌웨어에서는 잔량만 표시된다.
+   - 플래시 후 서비스가 안 보이면 1단계처럼 다시 페어링한 다음 확인한다.
+6. **패키징**
    - macOS `.app`(`NSBluetoothAlwaysUsageDescription`, `LSUIElement`), Windows 실행 파일(콘솔 창 없음), 로그인 시 실행, GitHub Actions 릴리스.
    - 완료 기준: 릴리스 산출물을 새로 설치해 권한 요청부터 트레이 표시까지 동작한다.
 
@@ -122,12 +152,6 @@ assets/         꽃게 원화
 - **macOS 서명:** 서명하지 않으면 첫 실행이 Gatekeeper에 막힌다. README에 해제 방법을 적는다.
 - **Windows 트레이 숨김:** 새 아이콘은 기본적으로 오버플로 영역에 들어간다. 사용자가 직접 고정해야 한다.
 - **펌웨어 설정 장벽:** 주변부 잔량은 `.conf` 두 줄이 필요하다. 설정 전에도 중앙 반쪽 집게발은 채워지게 하고, 메뉴에서 설정 방법을 안내한다.
-
-## 제외한 기능
-
-레이어 번호와 프로파일 번호는 stock ZMK가 호스트에 알리지 않는다.
-
-- 레이어 전환은 키보드 MCU 안에서만 일어나고 호스트에는 결과 키코드만 간다.
-- ZMK Studio RPC에도 레이어 상태나 프로파일 조회가 없다 ([zmk-studio-messages](https://github.com/zmkfirmware/zmk-studio-messages/tree/main/proto/zmk)).
-- 표시하려면 커스텀 ZMK 모듈이 필요하다. 사용자마다 제3자 펌웨어 코드를 빌드에 넣어야 하고, ZMK 버전이 바뀔 때마다 모듈을 유지보수해야 해서 제외했다.
-- 모듈 없이 알 수 있는 것은 "이 호스트에 연결됨/아님"뿐이다.
+- **모듈 유지보수:** ZMK 내부 API가 바뀌면 모듈 빌드가 깨진다. 2026년 2월에도 endpoint 함수 이름이 바뀌었다 ([zmk-layer-hud 문서](https://github.com/rafaelromao/zmk-layer-hud/blob/main/docs/zmk-setup.md)). ZMK `main` 기준으로 맞추고 CI에서 모듈을 빌드한다.
+- **레이어 숫자 깜빡임:** hold 레이어는 누르는 동안만 숫자가 바뀐다. 거슬리면 메뉴에서 끌 수 있게 한다.
+- **16px에서 숫자:** 등딱지에 3×5px 숫자가 들어가야 한다. 3단계 스냅샷에서 확인한다.
