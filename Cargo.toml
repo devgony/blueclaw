@@ -1,0 +1,25 @@
+[package]
+name = "blueclaw"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bluest = "0.7.0"
+dirs = "7.0.0"
+futures-lite = "2.7.0"
+serde = { version = "1.0.230", features = ["derive"] }
+tiny-skia = "0.12.0"
+tokio = { version = "1.54.1", features = ["rt", "macros", "time", "sync"] }
+toml = "1.2.3"
+tray-icon = "0.28.0"
+winit = "0.30.13"
+
+# objc2 checks method type encodings in debug builds. objc2-foundation 0.3.2
+# declares `-[NSUUID getUUIDBytes:]` as taking `[16C]`, but the concrete class
+# on current macOS takes `char *`, so reading a device id panics. Release
+# builds never run the check.
+[profile.dev.package.objc2]
+debug-assertions = false
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
