@@ -164,13 +164,18 @@ fn draw_claw(pixmap: &mut Pixmap, claw: Claw, mirrored: bool, offline: bool, sca
         (false, true) => RED,
         (false, false) => BLUE,
     };
+    if percent >= 100 {
+        // Full is the whole claw, its soft edge included.
+        pixmap.fill_path(&path, &paint(colour, 255), FillRule::Winding, transform, None);
+        return;
+    }
     pixmap.fill_path(&path, &paint(colour, EMPTY_ALPHA), FillRule::Winding, transform, None);
 
     // The filled part ends on a whole pixel row, so a small icon shows crisp
     // steps instead of a blurred edge.
     let top = ((CLAW_CENTER.1 - CLAW_RADIUS) * scale).round();
     let bottom = ((CLAW_CENTER.1 + CLAW_RADIUS) * scale).round();
-    let rows = ((bottom - top) * f32::from(percent.min(100)) / 100.0).round();
+    let rows = ((bottom - top) * f32::from(percent) / 100.0).round();
     let size = pixmap.width();
     let filled = Rect::from_ltrb(0.0, bottom - rows, size as f32, bottom).and_then(|filled| {
         let mut mask = Mask::new(size, size)?;
