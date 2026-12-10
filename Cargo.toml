@@ -26,10 +26,14 @@ debug-assertions = false
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
+# Build, then package, with the same profile and target:
+#   cargo build --release && cargo packager --release
+# The packager does not build: a build hook here could not know the target
+# given on its command line.
 [package.metadata.packager]
 product-name = "blueclaw"
 identifier = "io.github.devgony.blueclaw"
-before-packaging-command = "cargo build --release"
+publisher = "devgony"
 icons = ["assets/icon.png"]
 
 [package.metadata.packager.macos]
