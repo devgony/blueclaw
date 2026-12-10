@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode};
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
 use blueclaw::battery::Source;
 use blueclaw::ble;
 use blueclaw::config::{self, Config};
@@ -72,16 +72,25 @@ fn tray_image(icon: &icon::Icon) -> Icon {
     Icon::from_rgba(pixels, canvas, canvas).expect("the pixel buffer matches the image size")
 }
 
-/// Registers this executable to start when the user logs in. `None` when the
-/// OS will not say where the executable is.
+/// Registers this executable to start when the user logs in, for this user
+/// only. `None` when the OS will not say where the executable is.
 fn login_item() -> Option<AutoLaunch> {
     let executable = std::env::current_exe().ok()?;
-    AutoLaunchBuilder::new()
+    let login = AutoLaunchBuilder::new()
         .set_app_name("blueclaw")
         .set_app_path(executable.to_str()?)
         .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
+        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
         .build()
-        .ok()
+        .ok()?;
+    // The registration names a path. Renew it, so that an app that was moved
+    // still starts from where it is now.
+    if login.is_enabled().unwrap_or(false)
+        && let Err(error) = login.enable()
+    {
+        eprintln!("blueclaw: cannot renew the login item: {error}");
+    }
+    Some(login)
 }
 
 fn add(menu: &Menu, item: &dyn IsMenuItem) {
@@ -172,6 +181,8 @@ struct App {
     tooltip: Option<String>,
     menu: Option<model::Menu>,
     login: Option<AutoLaunch>,
+    /// The "Start at login" mark in the menu; `None` when there is no such item.
+    start_at_login: Option<bool>,
 }
 
 impl App {
@@ -196,22 +207,22 @@ impl App {
                 Err(error) => eprintln!("blueclaw: cannot update the tooltip: {error}"),
             }
         }
-        if rebuild_menu || self.menu.as_ref() != Some(&view.menu) {
-            let start_at_login = self.login.as_ref().and_then(|login| login.is_enabled().ok());
+        // The login item can be changed outside the app, in the OS settings.
+        let start_at_login = self.login.as_ref().and_then(|login| login.is_enabled().ok());
+        if rebuild_menu || self.menu.as_ref() != Some(&view.menu) || self.start_at_login != start_at_login {
             tray.set_menu(Some(Box::new(build_menu(&view.menu, start_at_login))));
             self.menu = Some(view.menu);
+            self.start_at_login = start_at_login;
         }
     }
 
+    /// Does what the clicked item showed: turns starting at login on if it
+    /// was unmarked, off if it was marked.
     fn toggle_start_at_login(&self) {
-        let Some(login) = &self.login else {
+        let (Some(login), Some(marked)) = (&self.login, self.start_at_login) else {
             return;
         };
-        let toggled = match login.is_enabled() {
-            Ok(true) => login.disable(),
-            Ok(false) => login.enable(),
-            Err(error) => Err(error),
-        };
+        let toggled = if marked { login.disable() } else { login.enable() };
         if let Err(error) = toggled {
             eprintln!("blueclaw: cannot change the login item: {error}");
         }
@@ -273,7 +284,7 @@ impl ApplicationHandler<UserEvent> for App {
 
 fn tray() -> Result<(), Box<dyn std::error::Error>> {
     let (config_path, history_path) = config::paths().ok_or("the OS reports no per-user data directory")?;
-    let config = Config::load_or_set_aside(&config_path);
+    let (config, writable) = Config::load_for_editing(&config_path, unix_now());
     let history = History::load(history_path)?;
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
@@ -299,8 +310,9 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
 
-    let model = Model::new(config, config_path, history);
-    let mut app = App { model, tray: None, icon: None, tooltip: None, menu: None, login: login_item() };
+    let model = Model::new(config, writable.then_some(config_path), history);
+    let mut app =
+        App { model, tray: None, icon: None, tooltip: None, menu: None, login: login_item(), start_at_login: None };
     event_loop.run_app(&mut app)?;
     Ok(())
 }

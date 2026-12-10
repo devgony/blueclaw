@@ -12,6 +12,7 @@ use bluest::btuuid::descriptors::CHARACTERISTIC_USER_DESCRIPTION;
 use bluest::btuuid::services::{BATTERY, DEVICE_INFORMATION};
 use bluest::{Adapter, Characteristic, ConnectionEvent, Device};
 use futures_lite::StreamExt;
+use futures_lite::future::poll_once;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -26,6 +27,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 const POLL: Duration = Duration::from_secs(5);
 /// Pause before talking to the adapter again after it failed.
 const RETRY: Duration = Duration::from_secs(30);
+/// How long `probe` waits for the first reading of every characteristic.
+const FIRST_READINGS: Duration = Duration::from_secs(5);
 /// What ZMK puts in the Device Information Service unless a build overrides
 /// it.
 const ZMK_MANUFACTURER: &[u8] = b"ZMK Project";
@@ -48,6 +51,9 @@ pub enum Event {
     Module { id: String, state: Option<module::State>, live: bool },
     /// From the firmware module: the profile this host is bonded on.
     HostProfile { id: String, profile: Option<u8> },
+    /// The keyboard notified a value it had already sent: nothing changed,
+    /// but it is in use.
+    Heard { id: String },
 }
 
 type Sink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -59,7 +65,8 @@ struct Battery {
 
 /// What this app reads from one device.
 struct Gatt {
-    manufacturer: Option<Vec<u8>>,
+    /// `Err` when the Device Information Service could not be read.
+    manufacturer: Result<Option<Vec<u8>>>,
     batteries: Vec<Battery>,
     /// The firmware module's characteristics.
     state: Option<Characteristic>,
@@ -75,9 +82,21 @@ fn is_zmk(manufacturer: Option<&[u8]>, relays_a_half: bool, has_module: bool) ->
 }
 
 impl Gatt {
-    fn is_zmk(&self) -> bool {
+    /// An error when the manufacturer is the only way to tell and it could
+    /// not be read: the device is neither accepted nor written off.
+    fn is_zmk(&self) -> Result<bool> {
         let relays_a_half = self.batteries.iter().any(|battery| battery.source != Source::Central);
-        is_zmk(self.manufacturer.as_deref(), relays_a_half, self.state.is_some())
+        let has_module = self.state.is_some();
+        match &self.manufacturer {
+            Ok(manufacturer) => Ok(is_zmk(manufacturer.as_deref(), relays_a_half, has_module)),
+            Err(_) if relays_a_half || has_module => Ok(true),
+            Err(error) => Err(format!("cannot read the manufacturer: {error}").into()),
+        }
+    }
+
+    /// How many characteristics `watch_all` takes a first reading of.
+    fn readings(&self) -> usize {
+        self.batteries.len() + usize::from(self.state.is_some()) + usize::from(self.host_profile.is_some())
     }
 }
 
@@ -102,12 +121,19 @@ async fn source_of(characteristic: &Characteristic) -> Result<Source> {
 
 /// Every Battery Level characteristic of `device`, across all of its Battery
 /// Services: ZMK exposes the relayed halves in a second service with the same
-/// UUID as the central's. A level that cannot be identified is left out
+/// UUID as the central's. A service or level that cannot be read is left out
 /// rather than taking the others down with it.
 async fn batteries(device: &Device) -> Result<Vec<Battery>> {
     let mut found = Vec::new();
     for service in device.discover_services_with_uuid(BATTERY).await? {
-        for characteristic in service.discover_characteristics_with_uuid(BATTERY_LEVEL).await? {
+        let characteristics = match service.discover_characteristics_with_uuid(BATTERY_LEVEL).await {
+            Ok(characteristics) => characteristics,
+            Err(error) => {
+                eprintln!("blueclaw: {}: skipping a battery service: {error}", device.id());
+                continue;
+            }
+        };
+        for characteristic in characteristics {
             match source_of(&characteristic).await {
                 Ok(source) => found.push(Battery { source, characteristic }),
                 Err(error) => eprintln!("blueclaw: {}: skipping a battery level: {error}", device.id()),
@@ -145,12 +171,8 @@ async fn module_characteristics(device: &Device) -> Result<(Option<Characteristi
 
 async fn discover(device: &Device) -> Result<Gatt> {
     let batteries = batteries(device).await?;
-    // The name and the module are extras: failing to read them must not hide
-    // the batteries.
-    let manufacturer = manufacturer(device).await.unwrap_or_else(|error| {
-        eprintln!("blueclaw: {}: cannot read the manufacturer: {error}", device.id());
-        None
-    });
+    let manufacturer = manufacturer(device).await;
+    // The module is an extra: failing to read it must not hide the batteries.
     let (state, host_profile) = module_characteristics(device).await.unwrap_or_else(|error| {
         eprintln!("blueclaw: {}: cannot read the firmware module: {error}", device.id());
         (None, None)
@@ -166,17 +188,19 @@ fn level(value: &[u8]) -> Option<u8> {
     }
 }
 
-/// Follows one characteristic: subscribes, then reads it, then passes on
-/// every value that differs from the one before. `decode` turns a value into
-/// an event and is told whether it arrived as a notification.
+/// Follows one characteristic of keyboard `id`: subscribes, then reads it,
+/// then passes on every value that differs from the one before. `decode`
+/// turns a value into an event and is told whether it arrived as a
+/// notification.
 ///
 /// Subscribing comes first so that a change right after the read is not
-/// missed. The task returns whether notifications ever flowed: a subscription
-/// that stops after working means the session is over, one that never worked
-/// leaves the reading it took.
+/// missed. The task returns whether a notification ever arrived: a
+/// subscription that stops after delivering means the session is over, one
+/// that never delivered leaves the reading it took.
 fn watch(
     tasks: &mut JoinSet<bool>,
-    label: String,
+    id: String,
+    what: String,
     characteristic: Characteristic,
     events: mpsc::UnboundedSender<Event>,
     decode: impl Fn(&[u8], bool) -> Option<Event> + Send + 'static,
@@ -185,7 +209,7 @@ fn watch(
         let mut updates = match characteristic.notify().await {
             Ok(updates) => Some(updates),
             Err(error) => {
-                eprintln!("blueclaw: {label}: no notifications: {error}");
+                eprintln!("blueclaw: {id}: {what}: no notifications: {error}");
                 None
             }
         };
@@ -197,40 +221,76 @@ fn watch(
                 Some(value)
             }
             Err(error) => {
-                eprintln!("blueclaw: {label}: cannot read: {error}");
+                eprintln!("blueclaw: {id}: {what}: cannot read: {error}");
                 None
             }
         };
         let Some(updates) = &mut updates else {
             return false;
         };
-        while let Some(Ok(value)) = updates.next().await {
-            // ZMK repeats itself; only changes are worth waking the tray for.
-            if last.as_ref() == Some(&value) {
-                continue;
+
+        // Notifications that queued up during the read are older than its
+        // answer or repeat it. Only the last of them can be news, and the
+        // ones before it must not be replayed after the reading.
+        let mut queued = None;
+        while let Some(Some(Ok(value))) = poll_once(updates.next()).await {
+            queued = Some(value);
+        }
+        let mut delivered = queued.is_some();
+        if let Some(value) = queued
+            && last.as_ref() != Some(&value)
+        {
+            if let Some(event) = decode(&value, true) {
+                let _ = events.send(event);
             }
-            if let Some(event) = decode(&value, true)
+            last = Some(value);
+        }
+
+        while let Some(Ok(value)) = updates.next().await {
+            delivered = true;
+            // ZMK repeats itself; only changes are worth redrawing for.
+            let event = if last.as_ref() == Some(&value) {
+                Some(Event::Heard { id: id.clone() })
+            } else {
+                let event = decode(&value, true);
+                last = Some(value);
+                event
+            };
+            if let Some(event) = event
                 && events.send(event).is_err()
             {
                 break;
             }
-            last = Some(value);
         }
-        true
+        delivered
     });
 }
 
+/// Starts a task per characteristic of keyboard `id`.
 fn watch_all(tasks: &mut JoinSet<bool>, id: &str, gatt: Gatt, events: &mpsc::UnboundedSender<Event>) {
     for Battery { source, characteristic } in gatt.batteries {
         let owner = id.to_owned();
-        watch(tasks, format!("{id}: {source}"), characteristic, events.clone(), move |value, live| {
+        watch(tasks, id.to_owned(), source.to_string(), characteristic, events.clone(), move |value, live| {
             level(value).map(|raw| Event::Level { id: owner.clone(), source, raw, live })
         });
     }
     if let Some(characteristic) = gatt.state {
         let owner = id.to_owned();
-        watch(tasks, format!("{id}: module state"), characteristic, events.clone(), move |value, live| {
+        watch(tasks, id.to_owned(), "module state".into(), characteristic, events.clone(), move |value, live| {
             Some(Event::Module { id: owner.clone(), state: module::State::decode(value), live })
+        });
+    }
+    if let Some(characteristic) = gatt.host_profile {
+        let (owner, events) = (id.to_owned(), events.clone());
+        // Read once, next to the others: a slow answer must not hold up the batteries.
+        tasks.spawn(async move {
+            match characteristic.read().await {
+                Ok(value) => {
+                    let _ = events.send(Event::HostProfile { id: owner, profile: module::host_profile(&value) });
+                }
+                Err(error) => eprintln!("blueclaw: {owner}: cannot read the host profile: {error}"),
+            }
+            false
         });
     }
 }
@@ -249,8 +309,8 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<Sessi
     // Listening before the reads below, so that a disconnect during them is
     // not missed.
     let mut connection = adapter.device_connection_events(device).await?;
-    let mut gatt = discover(device).await?;
-    if !gatt.is_zmk() {
+    let gatt = discover(device).await?;
+    if !gatt.is_zmk()? {
         return Ok(Session::NotAKeyboard);
     }
 
@@ -258,17 +318,12 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<Sessi
     let name = device.name_async().await.unwrap_or_default();
     sink(Event::Connected { id: id.clone(), name });
 
-    if let Some(characteristic) = gatt.host_profile.take() {
-        match characteristic.read().await {
-            Ok(value) => sink(Event::HostProfile { id: id.clone(), profile: module::host_profile(&value) }),
-            Err(error) => eprintln!("blueclaw: {id}: cannot read the host profile: {error}"),
-        }
-    }
     let (events, mut updates) = mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
     watch_all(&mut tasks, &id, gatt, &events);
     drop(events);
 
+    let mut listening = true;
     loop {
         tokio::select! {
             Some(event) = updates.recv() => sink(event),
@@ -277,7 +332,13 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<Sessi
                     return Ok(Session::Over);
                 }
             }
-            Some(ConnectionEvent::Disconnected) = connection.next() => return Ok(Session::Over),
+            change = connection.next(), if listening => match change {
+                Some(ConnectionEvent::Disconnected) => return Ok(Session::Over),
+                Some(ConnectionEvent::Connected) => {}
+                // No more connection events; the monitor's poll still
+                // notices a keyboard that is gone.
+                None => listening = false,
+            },
             // Nothing left to listen to.
             else => return Ok(Session::Over),
         }
@@ -289,9 +350,9 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<Sessi
 async fn monitor(sink: &Sink) -> Result<()> {
     let adapter = Adapter::default().await?;
     let mut followers = JoinSet::new();
-    // Devices with a follower, and devices found not to be keyboards, for as
-    // long as the OS lists them as connected.
-    let mut following = HashMap::new();
+    // Devices with a running follower, and devices found not to be
+    // keyboards, for as long as the OS lists them as connected.
+    let mut following: HashMap<_, tokio::task::AbortHandle> = HashMap::new();
     let mut ignored = HashSet::new();
     let mut available = None;
     let mut poll = tokio::time::interval(POLL);
@@ -312,7 +373,7 @@ async fn monitor(sink: &Sink) -> Result<()> {
 
                 // The OS list is the truth: a follower can miss a disconnect.
                 let connected: HashSet<_> = devices.iter().map(Device::id).collect();
-                following.retain(|id, follower: &mut tokio::task::AbortHandle| {
+                following.retain(|id, follower| {
                     let stays = connected.contains(id);
                     if !stays {
                         follower.abort();
@@ -328,29 +389,33 @@ async fn monitor(sink: &Sink) -> Result<()> {
                         continue;
                     }
                     let (adapter, sink) = (adapter.clone(), sink.clone());
-                    let follower = followers.spawn({
-                        let id = id.clone();
-                        async move { (id, follow(&adapter, &device, &sink).await) }
-                    });
+                    let follower = followers.spawn(async move { follow(&adapter, &device, &sink).await });
                     following.insert(id, follower);
                 }
             }
-            Some(finished) = followers.join_next() => {
-                // An aborted follower was already reported as disconnected.
-                let Ok((id, session)) = finished else {
+            Some(finished) = followers.join_next_with_id() => {
+                let (task, session) = match finished {
+                    Ok((task, session)) => (task, Some(session)),
+                    // The follower panicked, or the poll above stopped it.
+                    Err(error) => (error.id(), None),
+                };
+                // A follower the poll retired is no longer on record, and its
+                // keyboard may already have a new one.
+                let Some(id) = following.iter().find(|(_, follower)| follower.id() == task).map(|(id, _)| id.clone())
+                else {
                     continue;
                 };
                 following.remove(&id);
                 match session {
-                    Ok(Session::NotAKeyboard) => {
+                    Some(Ok(Session::NotAKeyboard)) => {
                         ignored.insert(id);
+                        continue;
                     }
-                    Ok(Session::Over) => sink(Event::Disconnected { id: id.to_string() }),
-                    Err(error) => {
-                        eprintln!("blueclaw: {id}: {error}");
-                        sink(Event::Disconnected { id: id.to_string() });
-                    }
+                    Some(Ok(Session::Over)) | None => {}
+                    // Not written off: the next poll tries again.
+                    Some(Err(error)) => eprintln!("blueclaw: {id}: {error}"),
                 }
+                sink(Event::Disconnected { id: id.to_string() });
             }
         }
     }
@@ -374,9 +439,14 @@ pub fn run(sink: impl Fn(Event) + Send + Sync + 'static) -> ! {
     })
 }
 
+/// Whether `event` is the reading a watcher takes on connecting.
+fn is_first_reading(event: &Event) -> bool {
+    matches!(event, Event::Level { live: false, .. } | Event::Module { live: false, .. } | Event::HostProfile { .. })
+}
+
 /// Prints what every connected device with a battery exposes, then the
-/// keyboards' notifications for `watch`: the same reads the tray app does,
-/// for bug reports.
+/// keyboards' readings and their notifications for `watch`: the same reads
+/// the tray app does, for bug reports.
 pub async fn probe(watch: Duration) -> Result<()> {
     let adapter = Adapter::default().await?;
     adapter.wait_available().await?;
@@ -389,6 +459,7 @@ pub async fn probe(watch: Duration) -> Result<()> {
 
     let (events, mut updates) = mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
+    let mut awaited = 0;
     for device in &devices {
         let name = device.name_async().await.unwrap_or_else(|_| "(unnamed)".into());
         println!("{name}  [{}]", device.id());
@@ -397,25 +468,41 @@ pub async fn probe(watch: Duration) -> Result<()> {
         for service in device.discover_services().await? {
             println!("  service {}", service.uuid());
         }
-        let mut gatt = discover(device).await?;
-        let manufacturer = gatt.manufacturer.as_deref().map(String::from_utf8_lossy);
-        println!("  manufacturer: {manufacturer:?}");
+        let gatt = discover(device).await?;
+        match &gatt.manufacturer {
+            Ok(manufacturer) => println!("  manufacturer: {:?}", manufacturer.as_deref().map(String::from_utf8_lossy)),
+            Err(error) => println!("  manufacturer: cannot read: {error}"),
+        }
         for battery in &gatt.batteries {
             println!("  battery: {}", battery.source);
         }
-        if !gatt.is_zmk() {
-            println!("  not a ZMK keyboard: the tray ignores it");
-            continue;
-        }
-        if let Some(characteristic) = gatt.host_profile.take() {
-            match characteristic.read().await {
-                Ok(value) => println!("  module host profile: {:?}", module::host_profile(&value)),
-                Err(error) => println!("  module host profile: cannot read: {error}"),
+        match gatt.is_zmk() {
+            Ok(true) => {
+                awaited += gatt.readings();
+                watch_all(&mut tasks, &name, gatt, &events);
             }
+            Ok(false) => println!("  not a ZMK keyboard: the tray ignores it"),
+            Err(error) => println!("  {error}: the tray retries"),
         }
-        watch_all(&mut tasks, &name, gatt, &events);
     }
     drop(events);
+
+    // The first readings come before the clock starts, so that `probe 0`
+    // still prints them.
+    let first = tokio::time::sleep(FIRST_READINGS);
+    tokio::pin!(first);
+    while awaited > 0 {
+        tokio::select! {
+            _ = &mut first => break,
+            update = updates.recv() => match update {
+                Some(event) => {
+                    awaited -= usize::from(is_first_reading(&event));
+                    println!("{event:?}");
+                }
+                None => return Ok(()),
+            },
+        }
+    }
 
     println!("watching for {}s", watch.as_secs());
     let deadline = tokio::time::sleep(watch);

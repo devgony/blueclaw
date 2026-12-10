@@ -36,7 +36,9 @@ impl Keyboard {
 
 pub struct Model {
     config: Config,
-    config_path: PathBuf,
+    /// Where the settings are saved; `None` when the file there must not be
+    /// overwritten.
+    config_path: Option<PathBuf>,
     history: History,
     /// Connected keyboards by id.
     keyboards: BTreeMap<String, Keyboard>,
@@ -114,7 +116,7 @@ fn charged(at: u64, now: u64) -> String {
 }
 
 impl Model {
-    pub fn new(config: Config, config_path: PathBuf, history: History) -> Self {
+    pub fn new(config: Config, config_path: Option<PathBuf>, history: History) -> Self {
         Self { config, config_path, history, keyboards: BTreeMap::new(), blocked: None, moments: 0 }
     }
 
@@ -173,10 +175,16 @@ impl Model {
                     keyboard.host_profile = profile;
                 }
             }
+            Event::Heard { id } => {
+                if let Some(keyboard) = self.keyboards.get_mut(&id) {
+                    keyboard.active = moment;
+                }
+            }
         }
     }
 
-    /// Applies a menu command and saves the settings.
+    /// Applies a menu command and saves the settings. The change holds for
+    /// this run even when it cannot be saved.
     pub fn run(&mut self, command: Command) -> io::Result<()> {
         match command {
             Command::Pin(id) => self.config.pinned = id,
@@ -190,7 +198,10 @@ impl Model {
                 settings.correction = !settings.correction;
             }
         }
-        self.config.save(&self.config_path)
+        match &self.config_path {
+            Some(path) => self.config.save(path),
+            None => Err(io::Error::other("the settings file could not be read, so it is left as it is")),
+        }
     }
 
     /// The keyboard on display: the pinned one while it is connected,
@@ -308,10 +319,13 @@ impl Model {
             tooltip.push_str(&format!(" · layer {layer}"));
         }
 
-        let layouts = keyboard
-            .sources
+        // The usual pair is on offer even before the relayed half is seen: a
+        // keyboard whose central half is the right one needs it to swap.
+        let batteries: BTreeSet<Source> =
+            keyboard.sources.iter().copied().chain([Source::Central, Source::Peripheral(0)]).collect();
+        let layouts = batteries
             .iter()
-            .flat_map(|&left| keyboard.sources.iter().map(move |&right| (left, right)))
+            .flat_map(|&left| batteries.iter().map(move |&right| (left, right)))
             .filter(|(left, right)| left != right)
             .collect();
         View {
@@ -341,7 +355,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("blueclaw-model-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let history = History::load(directory.join("history.tsv")).unwrap();
-        Model::new(Config::default(), directory.join("config.toml"), history)
+        Model::new(Config::default(), Some(directory.join("config.toml")), history)
     }
 
     fn connect(model: &mut Model, id: &str) {
@@ -431,7 +445,11 @@ mod tests {
         let view = model.view(0);
         assert!(view.menu.setup_hint);
         assert_eq!((view.icon.left, view.icon.right), (claw(100), Claw::Unknown));
-        assert!(view.menu.keyboard.unwrap().layouts.is_empty());
+        // The usual pair can still be swapped, for a central half on the right.
+        assert_eq!(view.menu.keyboard.unwrap().layouts, [(Source::Central, P0), (P0, Source::Central)]);
+        model.run(Command::SetSides { id: "kbd".into(), left: P0, right: Source::Central }).unwrap();
+        let view = model.view(0);
+        assert_eq!((view.icon.left, view.icon.right), (Claw::Unknown, claw(100)));
     }
 
     #[test]
@@ -444,7 +462,7 @@ mod tests {
         model.run(Command::ToggleCorrection { id: "kbd".into() }).unwrap();
         assert_eq!(model.view(0).icon.left, claw(40));
         assert_eq!(model.view(0).menu.lines[1], "Left: 40%");
-        let saved = Config::load(&model.config_path).unwrap();
+        let saved = Config::load(model.config_path.as_ref().unwrap()).unwrap();
         assert!(!saved.keyboard("kbd").correction);
         assert!(saved.keyboard("other").correction);
     }
@@ -469,6 +487,10 @@ mod tests {
         let layer = module::State::decode(&[1, 2, 0, 1]);
         model.apply(Event::Module { id: "urchin".into(), state: layer, live: true }, 0);
         assert_eq!(model.view(0).menu.lines[0], "URCHIN");
+        // So does a notification that repeats what the keyboard said before.
+        model.apply(Event::Heard { id: "sweep".into() }, 0);
+        assert_eq!(model.view(0).menu.lines[0], "SWEEP");
+        model.apply(Event::Heard { id: "urchin".into() }, 0);
 
         model.run(Command::Pin(Some("sweep".into()))).unwrap();
         notify(&mut model, "urchin", P0, 98);
@@ -490,7 +512,7 @@ mod tests {
         // Another keyboard takes over the display before the click lands.
         notify(&mut model, "sweep", Source::Central, 90);
         model.run(Command::ToggleCorrection { id: open }).unwrap();
-        let saved = Config::load(&model.config_path).unwrap();
+        let saved = Config::load(model.config_path.as_ref().unwrap()).unwrap();
         assert!(!saved.keyboard("urchin").correction);
         assert!(saved.keyboard("sweep").correction);
     }

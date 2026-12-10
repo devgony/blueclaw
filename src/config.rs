@@ -59,24 +59,34 @@ impl Config {
         }
     }
 
-    /// Reads the settings at `path`, falling back to defaults when the file
-    /// cannot be used. A file that does not parse is first moved aside to
-    /// `config.invalid.toml`: saving the defaults later must not destroy what
-    /// the user wrote.
-    pub fn load_or_set_aside(path: &Path) -> Self {
+    /// Reads the settings at `path` for an app that saves them back there,
+    /// falling back to defaults when the file cannot be used. Returns the
+    /// settings and whether saving is safe.
+    ///
+    /// A file that does not parse is first moved aside, as
+    /// `config.invalid-<now>.toml`, so that saving does not destroy what the
+    /// user wrote. When it cannot be moved, or cannot be read at all, saving
+    /// is not safe.
+    pub fn load_for_editing(path: &Path, now: u64) -> (Self, bool) {
         let error = match Self::load(path) {
-            Ok(config) => return config,
+            Ok(config) => return (config, true),
             Err(error) => error,
         };
         eprintln!("blueclaw: ignoring {}: {error}", path.display());
-        if error.kind() == io::ErrorKind::InvalidData {
-            let aside = path.with_extension("invalid.toml");
-            match fs::rename(path, &aside) {
-                Ok(()) => eprintln!("blueclaw: kept it as {}", aside.display()),
-                Err(error) => eprintln!("blueclaw: cannot move it aside: {error}"),
+        if error.kind() != io::ErrorKind::InvalidData {
+            return (Self::default(), false);
+        }
+        let aside = path.with_extension(format!("invalid-{now}.toml"));
+        match fs::rename(path, &aside) {
+            Ok(()) => {
+                eprintln!("blueclaw: kept it as {}", aside.display());
+                (Self::default(), true)
+            }
+            Err(error) => {
+                eprintln!("blueclaw: cannot move it aside, settings will not be saved: {error}");
+                (Self::default(), false)
             }
         }
-        Self::default()
     }
 
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
@@ -156,7 +166,7 @@ mod tests {
     fn a_missing_file_is_defaults() {
         let path = scratch("missing");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
-        assert_eq!(Config::load_or_set_aside(&path), Config::default());
+        assert_eq!(Config::load_for_editing(&path, 1), (Config::default(), true));
     }
 
     #[test]
@@ -166,9 +176,26 @@ mod tests {
         fs::write(&path, "pinned = [").unwrap();
         assert_eq!(Config::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
 
-        let config = Config::load_or_set_aside(&path);
-        assert_eq!(config, Config::default());
+        let (config, writable) = Config::load_for_editing(&path, 7);
+        assert_eq!((&config, writable), (&Config::default(), true));
         config.save(&path).unwrap();
-        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid.toml")).unwrap(), "pinned = [");
+        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid-7.toml")).unwrap(), "pinned = [");
+
+        // A second broken file does not replace the first one kept.
+        fs::write(&path, "pinned = {").unwrap();
+        assert!(Config::load_for_editing(&path, 8).1);
+        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid-7.toml")).unwrap(), "pinned = [");
+        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid-8.toml")).unwrap(), "pinned = {");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_moved_aside_is_not_saved_over() {
+        let path = scratch("stuck");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "pinned = [").unwrap();
+        // The name it would be kept under is taken by a directory with something in it.
+        fs::create_dir_all(path.with_file_name("config.invalid-7.toml").join("occupied")).unwrap();
+        assert_eq!(Config::load_for_editing(&path, 7), (Config::default(), false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pinned = [");
     }
 }
