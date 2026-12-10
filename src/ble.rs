@@ -205,7 +205,8 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<()> {
 async fn monitor(sink: &Sink) -> Result<()> {
     let adapter = Adapter::default().await?;
     if !adapter.is_available().await? {
-        sink(Event::Unavailable { reason: "Bluetooth is off".into() });
+        // The adapter does not tell a radio that is off from an app without permission.
+        sink(Event::Unavailable { reason: "Bluetooth is off or not allowed for blueclaw".into() });
         adapter.wait_available().await?;
     }
     sink(Event::Available);
