@@ -72,8 +72,9 @@ impl History {
             fs::create_dir_all(directory)?;
         }
         let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        if std::mem::take(&mut self.unterminated) {
+        if self.unterminated {
             writeln!(file)?;
+            self.unterminated = false;
         }
         writeln!(file, "{}\t{device}\t{source}\t{}", sample.at, sample.raw)?;
         push(&mut self.samples, device, source, sample);
