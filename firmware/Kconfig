@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+
+# Set in a .conf shared by both halves of a split keyboard, so this depends on
+# nothing role-specific: the peripheral half accepts the assignment and
+# CMakeLists.txt leaves the service out of its build.
+config ZMK_BLUECLAW
+    bool "blueclaw host state service (active layer and BLE profile over GATT)"
+    depends on ZMK_BLE
+    imply ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING
+    imply ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_PROXY
+    help
+      Adds a GATT service that lets the blueclaw tray app read, and be notified
+      of, the selected output (USB or BLE), the BLE profile index and the
+      highest active keymap layer, and look up which BLE profile its own
+      connection belongs to. Only bonded hosts can read or subscribe.
+
+      The service is built on unibody keyboards and on the central half of a
+      split keyboard. On a split peripheral half this option has no effect.
+
+      On a BLE split central this also turns on fetching the peripheral
+      battery levels and reporting them to the host. Set those options to n
+      explicitly to keep them off.

@@ -1,0 +1,4 @@
+name: blueclaw
+build:
+  cmake: firmware
+  kconfig: firmware/Kconfig
