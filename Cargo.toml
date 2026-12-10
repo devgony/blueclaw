@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+auto-launch = "0.6.1"
 bluest = "0.7.0"
 dirs = "7.0.0"
 futures-lite = "2.7.0"

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode};
 use blueclaw::ble;
 use blueclaw::config::{self, Config};
 use blueclaw::history::History;
@@ -29,6 +30,7 @@ const SWAP_SIDES: &str = "swap-sides";
 const CORRECTION: &str = "correction";
 const SHOW_LAYER: &str = "show-layer";
 const MOST_RECENT: &str = "most-recent";
+const START_AT_LOGIN: &str = "start-at-login";
 /// Prefix of the menu id of a keyboard to pin; the keyboard's id follows.
 const KEYBOARD: &str = "keyboard:";
 
@@ -69,7 +71,20 @@ fn add(menu: &Menu, item: &dyn IsMenuItem) {
     menu.append(item).expect("a new item can be added to a new menu");
 }
 
-fn build_menu(model: &model::Menu) -> Menu {
+/// Registers this executable to start when the user logs in. `None` when the
+/// OS will not say where the executable is.
+fn login_item() -> Option<AutoLaunch> {
+    let executable = std::env::current_exe().ok()?;
+    AutoLaunchBuilder::new()
+        .set_app_name("blueclaw")
+        .set_app_path(executable.to_str()?)
+        .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
+        .build()
+        .ok()
+}
+
+/// `start_at_login` is `None` when the login item cannot be managed.
+fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
     let menu = Menu::new();
     for line in &model.lines {
         add(&menu, &MenuItem::new(line, false, None));
@@ -98,6 +113,9 @@ fn build_menu(model: &model::Menu) -> Menu {
     if model.setup_hint {
         add(&menu, &MenuItem::with_id(GUIDE, "Other half missing? Firmware setup…", true, None));
     }
+    if let Some(enabled) = start_at_login {
+        add(&menu, &CheckMenuItem::with_id(START_AT_LOGIN, "Start at login", true, enabled, None));
+    }
     add(&menu, &PredefinedMenuItem::separator());
     add(&menu, &MenuItem::with_id(QUIT, "Quit blueclaw", true, None));
     menu
@@ -115,6 +133,7 @@ struct App {
     tray: Option<TrayIcon>,
     /// What the tray currently shows.
     shown: Option<View>,
+    login: Option<AutoLaunch>,
 }
 
 impl App {
@@ -139,15 +158,31 @@ impl App {
             eprintln!("blueclaw: cannot update the tooltip: {error}");
         }
         if rebuild_menu || shown.map(|shown| &shown.menu) != Some(&view.menu) {
-            tray.set_menu(Some(Box::new(build_menu(&view.menu))));
+            let start_at_login = self.login.as_ref().and_then(|login| login.is_enabled().ok());
+            tray.set_menu(Some(Box::new(build_menu(&view.menu, start_at_login))));
         }
         self.shown = Some(view);
+    }
+
+    fn toggle_start_at_login(&self) {
+        let Some(login) = &self.login else {
+            return;
+        };
+        let toggled = match login.is_enabled() {
+            Ok(true) => login.disable(),
+            Ok(false) => login.enable(),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = toggled {
+            eprintln!("blueclaw: cannot change the login item: {error}");
+        }
     }
 
     fn clicked(&mut self, event_loop: &ActiveEventLoop, id: &str) {
         let command = match id {
             QUIT => return event_loop.exit(),
             GUIDE => return open_in_browser(SETUP_GUIDE),
+            START_AT_LOGIN => return self.toggle_start_at_login(),
             SWAP_SIDES => Command::ToggleSwapSides,
             CORRECTION => Command::ToggleCorrection,
             SHOW_LAYER => Command::ToggleShowLayer,
@@ -227,7 +262,8 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
 
-    let mut app = App { model: Model::new(config, config_path, history), tray: None, shown: None };
+    let model = Model::new(config, config_path, history);
+    let mut app = App { model, tray: None, shown: None, login: login_item() };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
