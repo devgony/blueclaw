@@ -580,12 +580,15 @@ mod tests {
         model.apply(level(50), 2 * DAY);
         assert_eq!(model.view(2 * DAY).menu.lines[1], "Left: 50% — about 10 days left");
 
+        // One reading up is not a charge yet; the next one settles it.
         model.apply(level(58), 2 * DAY + 60);
-        let view = model.view(2 * DAY + 60);
-        assert_eq!(view.icon.left, Claw::Level { percent: 58, charging: true });
-        assert_eq!(view.menu.lines[1], "Left: 58% — charging");
+        assert_eq!(model.view(2 * DAY + 60).icon.left, Claw::Level { percent: 58, charging: false });
+        model.apply(level(70), 2 * DAY + 120);
+        let view = model.view(2 * DAY + 120);
+        assert_eq!(view.icon.left, Claw::Level { percent: 70, charging: true });
+        assert_eq!(view.menu.lines[1], "Left: 70% — charging");
 
-        model.apply(level(55), 3 * DAY);
-        assert_eq!(model.view(5 * DAY).menu.lines[1], "Left: 55% — charged 2 days ago");
+        model.apply(level(66), 3 * DAY);
+        assert_eq!(model.view(5 * DAY).menu.lines[1], "Left: 66% — charged 2 days ago");
     }
 }

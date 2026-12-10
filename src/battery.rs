@@ -125,12 +125,16 @@ pub fn corrected(raw: u8, cutoff_mv: u16) -> u8 {
     charge.clamp(0.0, 100.0).round() as u8
 }
 
-/// A rise this far above the lowest reading since the last charge means the
-/// half is on a charger: a discharging cell only wanders by a point.
+/// A rise this far above the lowest reading since the last charge, held by
+/// the next reading too, means the half is on a charger. A single reading can
+/// jump this far on its own when the load lets go of the cell.
 const RISE_TO_CHARGING: u8 = 3;
 /// A fall this far below the highest reading while charging means the charger
 /// was removed: the voltage drops as soon as it is.
 const FALL_TO_DISCHARGING: u8 = 2;
+/// A charge only starts a new discharge to measure once the reading climbed
+/// this far above where it began. Less than that is noise that held twice.
+const MIN_CHARGE: u8 = 10;
 const DAY: u64 = 24 * 60 * 60;
 /// An estimate needs at least this much of a discharge to go on.
 const MIN_SPAN: u64 = DAY;
@@ -150,32 +154,46 @@ pub struct Outlook {
 /// out of one half's samples (oldest first). `percent` maps a raw reading to
 /// the charge it stands for.
 pub fn outlook(samples: &[Sample], percent: impl Fn(u8) -> u8) -> Outlook {
+    enum Phase {
+        Discharging,
+        /// One reading rose far enough; the next one decides. Holds that reading.
+        Rising(u8),
+        /// Holds the highest reading of this charge.
+        Charging(u8),
+    }
+
     let Some((first, rest)) = samples.split_first() else {
         return Outlook::default();
     };
 
-    let mut charging = false;
-    // Lowest reading while discharging, highest while charging.
-    let mut extreme = first.raw;
+    let mut phase = Phase::Discharging;
+    // Lowest reading of the discharge under way.
+    let mut low = first.raw;
     let mut discharge_start = *first;
     let mut charged_at = None;
     for sample in rest {
-        if charging {
-            if sample.raw + FALL_TO_DISCHARGING <= extreme {
-                charging = false;
-                extreme = sample.raw;
-                discharge_start = *sample;
-                charged_at = Some(sample.at);
-            } else {
-                extreme = extreme.max(sample.raw);
+        let risen = sample.raw >= low + RISE_TO_CHARGING;
+        phase = match phase {
+            Phase::Discharging | Phase::Rising(_) if !risen => {
+                low = low.min(sample.raw);
+                Phase::Discharging
             }
-        } else if sample.raw >= extreme + RISE_TO_CHARGING {
-            charging = true;
-            extreme = sample.raw;
-        } else {
-            extreme = extreme.min(sample.raw);
-        }
+            Phase::Discharging => Phase::Rising(sample.raw),
+            Phase::Rising(before) => Phase::Charging(before.max(sample.raw)),
+            Phase::Charging(high) if sample.raw + FALL_TO_DISCHARGING <= high => {
+                if high >= low + MIN_CHARGE {
+                    discharge_start = *sample;
+                    charged_at = Some(sample.at);
+                    low = sample.raw;
+                } else {
+                    low = low.min(sample.raw);
+                }
+                Phase::Discharging
+            }
+            Phase::Charging(high) => Phase::Charging(high.max(sample.raw)),
+        };
     }
+    let charging = matches!(phase, Phase::Charging(_));
 
     let last = samples[samples.len() - 1];
     let span = last.at.saturating_sub(discharge_start.at);
@@ -257,9 +275,23 @@ mod tests {
     }
 
     #[test]
-    fn a_rise_is_a_charge_and_a_wobble_is_not() {
-        assert!(outlook(&samples(&[(0, 50), (1, 49), (2, 52)]), |raw| raw).charging);
+    fn a_rise_that_holds_is_a_charge_and_a_wobble_is_not() {
+        assert!(outlook(&samples(&[(0, 50), (1, 49), (2, 52), (3, 53)]), |raw| raw).charging);
+        // Not yet: one reading can jump on its own.
+        assert!(!outlook(&samples(&[(0, 50), (1, 49), (2, 52)]), |raw| raw).charging);
         assert!(!outlook(&samples(&[(0, 50), (1, 49), (2, 51)]), |raw| raw).charging);
+    }
+
+    #[test]
+    fn noise_does_not_restart_the_estimate() {
+        // The cell sags under load and recovers: 48 -> 51 -> 52 holds twice
+        // but climbs nowhere near a charge.
+        let history = samples(&[(0, 60), (30, 50), (31, 48), (32, 51), (33, 52), (34, 50), (48, 50), (49, 49)]);
+        let outlook = outlook(&history, |raw| raw);
+        assert!(!outlook.charging);
+        assert_eq!(outlook.charged_at, None);
+        // Still measured from the start: 11 points in 49 hours.
+        assert!(outlook.days_left.is_some_and(|days| (days - 49.0 * 49.0 / 24.0 / 11.0).abs() < 0.01));
     }
 
     #[test]
