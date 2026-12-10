@@ -58,7 +58,7 @@ ZMK 기반 분할 키보드(Ferris Sweep, Urchin 등)의 좌우 반쪽 배터리
 - ZMK는 주변부 반쪽 잔량을 두 번째 Battery Service(0x180F)로 노출한다. 각 Battery Level 값에는 `"Peripheral N"` 설명자(0x2901)가 붙어 있어 어느 반쪽인지 구분할 수 있다 ([central_bas_proxy.c](https://github.com/zmkfirmware/zmk/blob/main/app/src/split/bluetooth/central_bas_proxy.c)).
 - 잔량은 notify로 온다. 최초 1회 읽고 이후에는 구독만 하며, 폴링하지 않는다.
 - ZMK는 여러 호스트에 동시에 연결된 상태로 남고, 활성 프로파일의 호스트만 키 입력을 받는다 ([ZMK 문서](https://zmk.dev/docs/features/bluetooth)). 그래서 다른 호스트로 입력 중이어도 잔량은 읽을 수 있다.
-- macOS는 `NSBluetoothAlwaysUsageDescription`이 든 `.app` 번들이 아니면 Bluetooth 접근 시 프로세스를 종료한다.
+- macOS는 Bluetooth를 쓰는 프로세스에 `NSBluetoothAlwaysUsageDescription`을 요구한다. 배포물은 이 키가 든 `.app` 번들이어야 한다. 개발 중에는 Bluetooth 권한을 받은 터미널 앱에서 실행하면 번들 없이 동작한다 ([btleplug README](https://github.com/deviceplug/btleplug#macos)).
 
 ## 구조
 
@@ -101,6 +101,8 @@ assets/         꽃게 원화
    - 안 보이면 호스트가 예전 서비스 목록을 캐시한 것일 수 있다. 호스트에서 키보드를 제거하고 `&bt BT_CLR` 후 다시 페어링한 다음 확인한다.
 2. **BLE 스파이크 (CLI)**
    - `bluest`로 연결된 키보드를 찾아 좌우 %를 출력한다.
+   - macOS에서는 번들 없이 터미널에서 실행한다. 시스템 설정 → 개인정보 보호 및 보안 → Bluetooth에서 쓰는 터미널 앱을 허용해 둔다. 5단계 패키징에 의존하지 않는다.
+   - 터미널 권한으로 안 되면 `build.rs`에서 링커 인자 `-sectcreate __TEXT __info_plist`로 `Info.plist`를 바이너리에 넣는 방법을 시도한다(미확인).
    - 완료 기준: macOS와 Windows 양쪽에서 좌우 값이 나오고, 잔량 변화가 notify로 들어온다.
    - 가장 큰 리스크라서 먼저 한다.
 3. **아이콘 렌더러**
