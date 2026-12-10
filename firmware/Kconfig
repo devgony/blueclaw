@@ -12,7 +12,8 @@ config ZMK_BLUECLAW
       Adds a GATT service that lets the blueclaw tray app read, and be notified
       of, the selected output (USB or BLE), the BLE profile index and the
       highest active keymap layer, and look up which BLE profile its own
-      connection belongs to. Only bonded hosts can read or subscribe.
+      connection belongs to. Reading and subscribing need an encrypted link,
+      the same protection ZMK gives its HID service.
 
       The service is built on unibody keyboards and on the central half of a
       split keyboard. On a split peripheral half this option has no effect.
