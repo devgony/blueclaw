@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::battery::{CUTOFF_RANGE_MV, DEFAULT_CUTOFF_MV};
+use crate::battery::{CUTOFF_RANGE_MV, DEFAULT_CUTOFF_MV, Source};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,9 +29,10 @@ impl Default for Config {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Keyboard {
-    /// Show the halves on the opposite claws: for a keyboard whose central
-    /// half is the right one.
-    pub swap_sides: bool,
+    /// The battery shown on the left claw: `central` or `peripheralN`.
+    pub left: Source,
+    /// The battery shown on the right claw.
+    pub right: Source,
     /// Convert ZMK's voltage-based percentage to charge on a LiPo curve. Off
     /// for boards with a fuel gauge, which already report charge.
     pub correction: bool,
@@ -40,8 +41,10 @@ pub struct Keyboard {
 }
 
 impl Default for Keyboard {
+    /// ZMK's usual split: the left half is the central one and relays the
+    /// right half.
     fn default() -> Self {
-        Self { swap_sides: false, correction: true, cutoff_mv: DEFAULT_CUTOFF_MV }
+        Self { left: Source::Central, right: Source::Peripheral(0), correction: true, cutoff_mv: DEFAULT_CUTOFF_MV }
     }
 }
 
@@ -54,6 +57,26 @@ impl Config {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Reads the settings at `path`, falling back to defaults when the file
+    /// cannot be used. A file that does not parse is first moved aside to
+    /// `config.invalid.toml`: saving the defaults later must not destroy what
+    /// the user wrote.
+    pub fn load_or_set_aside(path: &Path) -> Self {
+        let error = match Self::load(path) {
+            Ok(config) => return config,
+            Err(error) => error,
+        };
+        eprintln!("blueclaw: ignoring {}: {error}", path.display());
+        if error.kind() == io::ErrorKind::InvalidData {
+            let aside = path.with_extension("invalid.toml");
+            match fs::rename(path, &aside) {
+                Ok(()) => eprintln!("blueclaw: kept it as {}", aside.display()),
+                Err(error) => eprintln!("blueclaw: cannot move it aside: {error}"),
+            }
+        }
+        Self::default()
     }
 
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
@@ -79,10 +102,11 @@ impl Config {
 }
 
 /// Where settings and the reading log live, or `None` when the OS reports no
-/// per-user directories.
+/// per-user directories. The log names the user's devices and when they were
+/// used, so it stays on this machine rather than in a roaming profile.
 pub fn paths() -> Option<(PathBuf, PathBuf)> {
     let config = dirs::config_dir()?.join("blueclaw").join("config.toml");
-    let history = dirs::data_dir()?.join("blueclaw").join("history.tsv");
+    let history = dirs::data_local_dir()?.join("blueclaw").join("history.tsv");
     Some((config, history))
 }
 
@@ -90,16 +114,23 @@ pub fn paths() -> Option<(PathBuf, PathBuf)> {
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("blueclaw-config-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        directory.join("config.toml")
+    }
+
     #[test]
     fn a_partial_file_keeps_defaults_for_the_rest() {
-        let config = Config::parse("[keyboards.abc]\nswap_sides = true\n").unwrap();
+        let config = Config::parse("[keyboards.abc]\nleft = \"peripheral0\"\nright = \"central\"\n").unwrap();
         assert!(config.show_layer);
         assert_eq!(config.pinned, None);
         assert_eq!(
             config.keyboard("abc"),
-            Keyboard { swap_sides: true, correction: true, cutoff_mv: DEFAULT_CUTOFF_MV }
+            Keyboard { left: Source::Peripheral(0), right: Source::Central, ..Keyboard::default() }
         );
         assert_eq!(config.keyboard("unknown"), Keyboard::default());
+        assert!(Config::parse("[keyboards.abc]\nleft = \"left\"\n").is_err());
     }
 
     #[test]
@@ -111,26 +142,33 @@ mod tests {
 
     #[test]
     fn saved_settings_load_back() {
-        let path = std::env::temp_dir()
-            .join(format!("blueclaw-config-{}", std::process::id()))
-            .join("config.toml");
+        let path = scratch("saved");
         let mut config = Config { pinned: Some("DD:D6".into()), show_layer: false, ..Config::default() };
         config.keyboards.insert(
             "DD:D6".into(),
-            Keyboard { swap_sides: true, correction: false, cutoff_mv: 3500 },
+            Keyboard { left: Source::Peripheral(1), right: Source::Peripheral(0), correction: false, cutoff_mv: 3500 },
         );
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
     }
 
     #[test]
-    fn a_missing_file_is_defaults_and_a_broken_one_is_an_error() {
-        let directory = std::env::temp_dir().join(format!("blueclaw-config-missing-{}", std::process::id()));
-        assert_eq!(Config::load(&directory.join("absent.toml")).unwrap(), Config::default());
+    fn a_missing_file_is_defaults() {
+        let path = scratch("missing");
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+        assert_eq!(Config::load_or_set_aside(&path), Config::default());
+    }
 
-        fs::create_dir_all(&directory).unwrap();
-        let broken = directory.join("broken.toml");
-        fs::write(&broken, "pinned = [").unwrap();
-        assert_eq!(Config::load(&broken).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    #[test]
+    fn a_broken_file_is_kept_aside_instead_of_overwritten() {
+        let path = scratch("broken");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "pinned = [").unwrap();
+        assert_eq!(Config::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let config = Config::load_or_set_aside(&path);
+        assert_eq!(config, Config::default());
+        config.save(&path).unwrap();
+        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid.toml")).unwrap(), "pinned = [");
     }
 }

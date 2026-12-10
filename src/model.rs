@@ -23,26 +23,14 @@ struct Keyboard {
     /// From the firmware module.
     state: Option<module::State>,
     host_profile: Option<u8>,
-    /// Position of its last reading among all readings: the keyboard heard
-    /// from most recently is the one shown.
-    heard: u64,
+    /// When it last connected or sent a notification, as a position among all
+    /// such moments: the keyboard with the latest one is the one shown.
+    active: u64,
 }
 
 impl Keyboard {
     fn is_split(&self) -> bool {
         self.sources.iter().any(|source| matches!(source, Source::Peripheral(_)))
-    }
-
-    /// The batteries shown on the left and right claws. A keyboard behind a
-    /// dongle has two relayed halves; otherwise the central half is one side
-    /// and the relayed half the other.
-    fn sides(&self, swap: bool) -> (Source, Source) {
-        let mut relayed = self.sources.iter().filter(|source| matches!(source, Source::Peripheral(_)));
-        let sides = match (relayed.next(), relayed.next()) {
-            (Some(&first), Some(&second)) => (first, second),
-            (first, _) => (Source::Central, first.copied().unwrap_or(Source::Peripheral(0))),
-        };
-        if swap { (sides.1, sides.0) } else { sides }
     }
 }
 
@@ -54,16 +42,19 @@ pub struct Model {
     keyboards: BTreeMap<String, Keyboard>,
     /// Why Bluetooth cannot be used, while it cannot.
     blocked: Option<String>,
-    readings: u64,
+    /// Counts connections and notifications, to order them.
+    moments: u64,
 }
 
-/// A change the user asks for from the menu.
+/// A change the user asks for from the menu. Commands about one keyboard name
+/// it: the keyboard on display can change while its menu is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Always show this keyboard, or with `None` the one heard from last.
+    /// Always show this keyboard, or with `None` the one active last.
     Pin(Option<String>),
-    ToggleSwapSides,
-    ToggleCorrection,
+    /// Show these batteries of the keyboard on the left and right claws.
+    SetSides { id: String, left: Source, right: Source },
+    ToggleCorrection { id: String },
     ToggleShowLayer,
 }
 
@@ -74,14 +65,25 @@ pub struct Choice {
     pub pinned: bool,
 }
 
+/// The menu entries about the keyboard on display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardMenu {
+    pub id: String,
+    /// The batteries on the left and right claws.
+    pub sides: (Source, Source),
+    /// Every way to put two of the keyboard's batteries on the claws; empty
+    /// when it has only one.
+    pub layouts: Vec<(Source, Source)>,
+    pub correction: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
     /// Status lines, not clickable.
     pub lines: Vec<String>,
     /// The connected keyboards, when there is more than one to choose from.
     pub keyboards: Vec<Choice>,
-    /// `(swap_sides, correction)` of the shown keyboard.
-    pub settings: Option<(bool, bool)>,
+    pub keyboard: Option<KeyboardMenu>,
     pub show_layer: bool,
     /// The shown keyboard reports no second half: point at the firmware
     /// options that turn it on.
@@ -113,11 +115,13 @@ fn charged(at: u64, now: u64) -> String {
 
 impl Model {
     pub fn new(config: Config, config_path: PathBuf, history: History) -> Self {
-        Self { config, config_path, history, keyboards: BTreeMap::new(), blocked: None, readings: 0 }
+        Self { config, config_path, history, keyboards: BTreeMap::new(), blocked: None, moments: 0 }
     }
 
     /// Takes in what the BLE monitor reported at `now` (unix seconds).
     pub fn apply(&mut self, event: Event, now: u64) {
+        self.moments += 1;
+        let moment = self.moments;
         match event {
             Event::Available => self.blocked = None,
             Event::Unavailable { reason } => {
@@ -131,19 +135,20 @@ impl Model {
                     levels: BTreeMap::new(),
                     state: None,
                     host_profile: None,
-                    heard: 0,
+                    active: moment,
                 };
                 self.keyboards.insert(id, keyboard);
             }
             Event::Disconnected { id } => {
                 self.keyboards.remove(&id);
             }
-            Event::Level { id, source, raw } => {
+            Event::Level { id, source, raw, live } => {
                 let Some(keyboard) = self.keyboards.get_mut(&id) else {
                     return;
                 };
-                self.readings += 1;
-                keyboard.heard = self.readings;
+                if live {
+                    keyboard.active = moment;
+                }
                 keyboard.sources.insert(source);
                 // The central answers 0 for a half it has not heard from yet.
                 if raw == 0 && source != Source::Central {
@@ -155,9 +160,12 @@ impl Model {
                     eprintln!("blueclaw: cannot log the reading: {error}");
                 }
             }
-            Event::Module { id, state } => {
+            Event::Module { id, state, live } => {
                 if let Some(keyboard) = self.keyboards.get_mut(&id) {
                     keyboard.state = state;
+                    if live {
+                        keyboard.active = moment;
+                    }
                 }
             }
             Event::HostProfile { id, profile } => {
@@ -173,28 +181,24 @@ impl Model {
         match command {
             Command::Pin(id) => self.config.pinned = id,
             Command::ToggleShowLayer => self.config.show_layer = !self.config.show_layer,
-            Command::ToggleSwapSides | Command::ToggleCorrection => {
-                let Some((id, _)) = self.shown() else {
-                    return Ok(());
-                };
-                let settings = self.config.keyboards.entry(id.to_owned()).or_default();
-                if command == Command::ToggleSwapSides {
-                    settings.swap_sides = !settings.swap_sides;
-                } else {
-                    settings.correction = !settings.correction;
-                }
+            Command::SetSides { id, left, right } => {
+                let settings = self.config.keyboards.entry(id).or_default();
+                (settings.left, settings.right) = (left, right);
+            }
+            Command::ToggleCorrection { id } => {
+                let settings = self.config.keyboards.entry(id).or_default();
+                settings.correction = !settings.correction;
             }
         }
         self.config.save(&self.config_path)
     }
 
     /// The keyboard on display: the pinned one while it is connected,
-    /// otherwise a split keyboard before anything else with a battery, and
-    /// among those the one heard from last.
+    /// otherwise the one that connected or notified last.
     fn shown(&self) -> Option<(&str, &Keyboard)> {
         let pinned = self.config.pinned.as_deref().and_then(|id| self.keyboards.get_key_value(id));
         pinned
-            .or_else(|| self.keyboards.iter().max_by_key(|(_, keyboard)| (keyboard.is_split(), keyboard.heard)))
+            .or_else(|| self.keyboards.iter().max_by_key(|(_, keyboard)| keyboard.active))
             .map(|(id, keyboard)| (id.as_str(), keyboard))
     }
 
@@ -250,7 +254,7 @@ impl Model {
                 menu: Menu {
                     lines: vec![status],
                     keyboards,
-                    settings: None,
+                    keyboard: None,
                     show_layer: self.config.show_layer,
                     setup_hint: false,
                 },
@@ -258,7 +262,7 @@ impl Model {
         };
 
         let settings = self.config.keyboard(id);
-        let (left, right) = keyboard.sides(settings.swap_sides);
+        let (left, right) = (settings.left, settings.right);
         let claw = |source: Source| match keyboard.levels.get(&source) {
             None => Claw::Unknown,
             Some(&raw) => Claw::Level {
@@ -290,8 +294,8 @@ impl Model {
             lines.push(match focus {
                 Focus::Here => format!("Profile {profile} — typing on this device"),
                 Focus::Elsewhere => format!("Profile {profile} — typing on another device"),
-                Focus::Usb => "Typing over USB".into(),
-                Focus::Nowhere => "No output connected".into(),
+                Focus::Usb => format!("Typing over USB (profile {profile} selected)"),
+                Focus::Nowhere => format!("No output connected (profile {profile} selected)"),
             });
         }
 
@@ -299,13 +303,29 @@ impl Model {
             Claw::Unknown => "–".to_owned(),
             Claw::Level { percent, .. } => format!("{percent}%"),
         };
+        let mut tooltip = format!("{} — L {} · R {}", keyboard.name, short(left), short(right));
+        if let Some(layer) = icon.layer {
+            tooltip.push_str(&format!(" · layer {layer}"));
+        }
+
+        let layouts = keyboard
+            .sources
+            .iter()
+            .flat_map(|&left| keyboard.sources.iter().map(move |&right| (left, right)))
+            .filter(|(left, right)| left != right)
+            .collect();
         View {
             icon,
-            tooltip: format!("{} — L {} · R {}", keyboard.name, short(left), short(right)),
+            tooltip,
             menu: Menu {
                 lines,
                 keyboards,
-                settings: Some((settings.swap_sides, settings.correction)),
+                keyboard: Some(KeyboardMenu {
+                    id: id.to_owned(),
+                    sides: (left, right),
+                    layouts,
+                    correction: settings.correction,
+                }),
                 show_layer: self.config.show_layer,
                 setup_hint: !keyboard.is_split(),
             },
@@ -328,8 +348,13 @@ mod tests {
         model.apply(Event::Connected { id: id.into(), name: id.to_uppercase() }, 0);
     }
 
-    fn level(model: &mut Model, id: &str, source: Source, raw: u8) {
-        model.apply(Event::Level { id: id.into(), source, raw }, 0);
+    /// The reading taken on connecting.
+    fn read(model: &mut Model, id: &str, source: Source, raw: u8) {
+        model.apply(Event::Level { id: id.into(), source, raw, live: false }, 0);
+    }
+
+    fn notify(model: &mut Model, id: &str, source: Source, raw: u8) {
+        model.apply(Event::Level { id: id.into(), source, raw, live: true }, 0);
     }
 
     fn claw(percent: u8) -> Claw {
@@ -345,64 +370,78 @@ mod tests {
         assert_eq!(model.view(0).icon, Icon::OFFLINE);
         assert_eq!(model.view(0).menu.lines, ["No keyboard connected"]);
 
+        connect(&mut model, "kbd");
         model.apply(Event::Unavailable { reason: "Bluetooth is off".into() }, 0);
+        assert_eq!(model.view(0).icon, Icon::OFFLINE);
         assert_eq!(model.view(0).menu.lines, ["Bluetooth is off"]);
         model.apply(Event::Available, 0);
         assert_eq!(model.view(0).menu.lines, ["No keyboard connected"]);
     }
 
     #[test]
-    fn central_is_left_and_the_relayed_half_right_unless_swapped() {
+    fn central_is_left_and_the_relayed_half_right_until_told_otherwise() {
         let mut model = model("sides");
         connect(&mut model, "kbd");
-        level(&mut model, "kbd", Source::Central, 100);
-        level(&mut model, "kbd", P0, 0);
+        read(&mut model, "kbd", Source::Central, 100);
+        read(&mut model, "kbd", P0, 0);
         // The relayed half has no reading yet, but it is still the right claw.
         let view = model.view(0);
         assert_eq!((view.icon.left, view.icon.right), (claw(100), Claw::Unknown));
         assert!(!view.menu.setup_hint);
         assert_eq!(view.menu.lines[2], "Right: no reading");
 
-        level(&mut model, "kbd", P0, 40);
+        notify(&mut model, "kbd", P0, 40);
         let view = model.view(0);
         assert_eq!((view.icon.left, view.icon.right), (claw(100), claw(18)));
         assert_eq!(view.tooltip, "KBD — L 100% · R 18%");
         assert_eq!(view.menu.lines[2], "Right: 18% (ZMK 40%)");
+        let keyboard = view.menu.keyboard.unwrap();
+        assert_eq!(keyboard.sides, (Source::Central, P0));
+        assert_eq!(keyboard.layouts, [(Source::Central, P0), (P0, Source::Central)]);
 
-        model.run(Command::ToggleSwapSides).unwrap();
+        model.run(Command::SetSides { id: "kbd".into(), left: P0, right: Source::Central }).unwrap();
         let view = model.view(0);
         assert_eq!((view.icon.left, view.icon.right), (claw(18), claw(100)));
     }
 
     #[test]
-    fn behind_a_dongle_the_two_relayed_halves_are_the_claws() {
-        let mut model = model("dongle");
+    fn an_unused_relay_slot_does_not_displace_the_central_half() {
+        // Firmware configured for two peripherals with only one in use.
+        let mut model = model("slots");
         connect(&mut model, "kbd");
-        level(&mut model, "kbd", Source::Central, 100);
-        level(&mut model, "kbd", P1, 100);
-        level(&mut model, "kbd", P0, 0);
+        read(&mut model, "kbd", Source::Central, 100);
+        read(&mut model, "kbd", P0, 100);
+        read(&mut model, "kbd", P1, 0);
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (Claw::Unknown, claw(100)));
+        assert_eq!((view.icon.left, view.icon.right), (claw(100), claw(100)));
+        assert_eq!(view.menu.keyboard.unwrap().layouts.len(), 6);
+
+        // Behind a dongle the user puts the two relayed halves on the claws.
+        notify(&mut model, "kbd", P1, 40);
+        model.run(Command::SetSides { id: "kbd".into(), left: P0, right: P1 }).unwrap();
+        let view = model.view(0);
+        assert_eq!((view.icon.left, view.icon.right), (claw(100), claw(18)));
     }
 
     #[test]
     fn a_keyboard_without_a_second_half_gets_the_setup_hint() {
         let mut model = model("hint");
         connect(&mut model, "kbd");
-        level(&mut model, "kbd", Source::Central, 100);
+        read(&mut model, "kbd", Source::Central, 100);
         let view = model.view(0);
         assert!(view.menu.setup_hint);
         assert_eq!((view.icon.left, view.icon.right), (claw(100), Claw::Unknown));
+        assert!(view.menu.keyboard.unwrap().layouts.is_empty());
     }
 
     #[test]
     fn correction_can_be_turned_off_per_keyboard_and_is_saved() {
         let mut model = model("correction");
         connect(&mut model, "kbd");
-        level(&mut model, "kbd", Source::Central, 40);
+        read(&mut model, "kbd", Source::Central, 40);
         assert_eq!(model.view(0).icon.left, claw(18));
 
-        model.run(Command::ToggleCorrection).unwrap();
+        model.run(Command::ToggleCorrection { id: "kbd".into() }).unwrap();
         assert_eq!(model.view(0).icon.left, claw(40));
         assert_eq!(model.view(0).menu.lines[1], "Left: 40%");
         let saved = Config::load(&model.config_path).unwrap();
@@ -411,49 +450,68 @@ mod tests {
     }
 
     #[test]
-    fn the_last_heard_split_keyboard_is_shown_unless_one_is_pinned() {
+    fn the_keyboard_active_last_is_shown_unless_one_is_pinned() {
         let mut model = model("choice");
-        connect(&mut model, "mouse");
         connect(&mut model, "sweep");
         connect(&mut model, "urchin");
-        level(&mut model, "sweep", Source::Central, 100);
-        level(&mut model, "sweep", P0, 100);
-        level(&mut model, "urchin", Source::Central, 100);
-        level(&mut model, "urchin", P0, 100);
-        // A later reading from a device with a single battery does not take over.
-        level(&mut model, "mouse", Source::Central, 100);
+        for keyboard in ["urchin", "sweep"] {
+            read(&mut model, keyboard, Source::Central, 100);
+            read(&mut model, keyboard, P0, 100);
+        }
+        // Readings taken on connecting are not activity: the last to connect shows.
         assert_eq!(model.view(0).menu.lines[0], "URCHIN");
-        assert_eq!(model.view(0).menu.keyboards.len(), 3);
+        assert_eq!(model.view(0).menu.keyboards.len(), 2);
 
-        level(&mut model, "sweep", P0, 99);
+        notify(&mut model, "sweep", P0, 99);
         assert_eq!(model.view(0).menu.lines[0], "SWEEP");
 
-        model.run(Command::Pin(Some("urchin".into()))).unwrap();
-        level(&mut model, "sweep", P0, 98);
+        // A layer change counts as much as a battery one.
+        let layer = module::State::decode(&[1, 2, 0, 1]);
+        model.apply(Event::Module { id: "urchin".into(), state: layer, live: true }, 0);
+        assert_eq!(model.view(0).menu.lines[0], "URCHIN");
+
+        model.run(Command::Pin(Some("sweep".into()))).unwrap();
+        notify(&mut model, "urchin", P0, 98);
         let view = model.view(0);
-        assert_eq!(view.menu.lines[0], "URCHIN");
-        assert!(view.menu.keyboards.iter().all(|choice| choice.pinned == (choice.id == "urchin")));
+        assert_eq!(view.menu.lines[0], "SWEEP");
+        assert!(view.menu.keyboards.iter().all(|choice| choice.pinned == (choice.id == "sweep")));
 
-        model.apply(Event::Disconnected { id: "urchin".into() }, 0);
-        assert_eq!(model.view(0).menu.lines[0], "SWEEP");
+        model.apply(Event::Disconnected { id: "sweep".into() }, 0);
+        assert_eq!(model.view(0).menu.lines[0], "URCHIN");
+    }
+
+    #[test]
+    fn a_setting_goes_to_the_keyboard_whose_menu_was_open() {
+        let mut model = model("target");
+        connect(&mut model, "sweep");
+        connect(&mut model, "urchin");
+        let open = model.view(0).menu.keyboard.unwrap().id;
+        assert_eq!(open, "urchin");
+        // Another keyboard takes over the display before the click lands.
+        notify(&mut model, "sweep", Source::Central, 90);
+        model.run(Command::ToggleCorrection { id: open }).unwrap();
+        let saved = Config::load(&model.config_path).unwrap();
+        assert!(!saved.keyboard("urchin").correction);
+        assert!(saved.keyboard("sweep").correction);
     }
 
     fn module_state(model: &mut Model, bytes: [u8; 4], host_profile: Option<u8>) {
         model.apply(Event::HostProfile { id: "kbd".into(), profile: host_profile }, 0);
-        model.apply(Event::Module { id: "kbd".into(), state: module::State::decode(&bytes) }, 0);
+        model.apply(Event::Module { id: "kbd".into(), state: module::State::decode(&bytes), live: true }, 0);
     }
 
     #[test]
     fn the_module_adds_the_layer_and_where_the_keyboard_types() {
         let mut model = model("module");
         connect(&mut model, "kbd");
-        level(&mut model, "kbd", Source::Central, 100);
+        read(&mut model, "kbd", Source::Central, 100);
 
         // Typing to this host on layer 2.
         module_state(&mut model, [1, 2, 0, 2], Some(0));
         let view = model.view(0);
         assert_eq!((view.icon.body, view.icon.layer), (Body::Normal, Some(2)));
         assert_eq!(view.menu.lines[3], "Profile 0 — typing on this device");
+        assert_eq!(view.tooltip, "KBD — L 100% · R – · layer 2");
 
         // The base layer is not written on the shell.
         module_state(&mut model, [1, 2, 0, 0], Some(0));
@@ -469,7 +527,7 @@ mod tests {
         module_state(&mut model, [1, 1, 0, 2], Some(0));
         let view = model.view(0);
         assert_eq!((view.icon.body, view.icon.layer), (Body::Normal, None));
-        assert_eq!(view.menu.lines[3], "Typing over USB");
+        assert_eq!(view.menu.lines[3], "Typing over USB (profile 0 selected)");
 
         // A format from newer firmware: battery only.
         module_state(&mut model, [9, 2, 0, 2], Some(0));
@@ -482,7 +540,7 @@ mod tests {
     fn the_layer_can_be_hidden() {
         let mut model = model("layer");
         connect(&mut model, "kbd");
-        level(&mut model, "kbd", Source::Central, 100);
+        read(&mut model, "kbd", Source::Central, 100);
         module_state(&mut model, [1, 2, 0, 3], Some(0));
         assert_eq!(model.view(0).icon.layer, Some(3));
         model.run(Command::ToggleShowLayer).unwrap();
@@ -494,18 +552,18 @@ mod tests {
     fn history_turns_into_charging_and_days_left() {
         let mut model = model("outlook");
         connect(&mut model, "kbd");
-        model.run(Command::ToggleCorrection).unwrap();
-        let read = |raw| Event::Level { id: "kbd".into(), source: Source::Central, raw };
-        model.apply(read(60), 0);
-        model.apply(read(50), 2 * DAY);
+        model.run(Command::ToggleCorrection { id: "kbd".into() }).unwrap();
+        let level = |raw| Event::Level { id: "kbd".into(), source: Source::Central, raw, live: true };
+        model.apply(level(60), 0);
+        model.apply(level(50), 2 * DAY);
         assert_eq!(model.view(2 * DAY).menu.lines[1], "Left: 50% — about 10 days left");
 
-        model.apply(read(58), 2 * DAY + 60);
+        model.apply(level(58), 2 * DAY + 60);
         let view = model.view(2 * DAY + 60);
         assert_eq!(view.icon.left, Claw::Level { percent: 58, charging: true });
         assert_eq!(view.menu.lines[1], "Left: 58% — charging");
 
-        model.apply(read(55), 3 * DAY);
+        model.apply(level(55), 3 * DAY);
         assert_eq!(model.view(5 * DAY).menu.lines[1], "Left: 55% — charged 2 days ago");
     }
 }

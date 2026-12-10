@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode};
+use blueclaw::battery::Source;
 use blueclaw::ble;
 use blueclaw::config::{self, Config};
 use blueclaw::history::History;
 use blueclaw::icon;
-use blueclaw::model::{self, Command, Model, View};
+use blueclaw::model::{self, Command, Model};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -26,13 +27,17 @@ const REFRESH: Duration = Duration::from_secs(60 * 60);
 
 const QUIT: &str = "quit";
 const GUIDE: &str = "guide";
-const SWAP_SIDES: &str = "swap-sides";
-const CORRECTION: &str = "correction";
 const SHOW_LAYER: &str = "show-layer";
 const MOST_RECENT: &str = "most-recent";
 const START_AT_LOGIN: &str = "start-at-login";
-/// Prefix of the menu id of a keyboard to pin; the keyboard's id follows.
+// Menu ids about one keyboard end in that keyboard's id, which may itself
+// contain colons.
+/// `keyboard:<id>`: pin the keyboard.
 const KEYBOARD: &str = "keyboard:";
+/// `correction:<id>`: toggle the keyboard's LiPo correction.
+const CORRECTION: &str = "correction:";
+/// `sides:<left>:<right>:<id>`: put these batteries on the claws.
+const SIDES: &str = "sides:";
 
 enum UserEvent {
     Ble(ble::Event),
@@ -67,10 +72,6 @@ fn tray_image(icon: &icon::Icon) -> Icon {
     Icon::from_rgba(pixels, canvas, canvas).expect("the pixel buffer matches the image size")
 }
 
-fn add(menu: &Menu, item: &dyn IsMenuItem) {
-    menu.append(item).expect("a new item can be added to a new menu");
-}
-
 /// Registers this executable to start when the user logs in. `None` when the
 /// OS will not say where the executable is.
 fn login_item() -> Option<AutoLaunch> {
@@ -81,6 +82,21 @@ fn login_item() -> Option<AutoLaunch> {
         .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .build()
         .ok()
+}
+
+fn add(menu: &Menu, item: &dyn IsMenuItem) {
+    menu.append(item).expect("a new item can be added to a new menu");
+}
+
+fn add_to(submenu: &Submenu, item: &dyn IsMenuItem) {
+    submenu.append(item).expect("a new item can be added to a new menu");
+}
+
+fn half_name(source: Source) -> String {
+    match source {
+        Source::Central => "central half".into(),
+        Source::Peripheral(index) => format!("relayed half {index}"),
+    }
 }
 
 /// `start_at_login` is `None` when the login item cannot be managed.
@@ -94,20 +110,25 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
     if !model.keyboards.is_empty() {
         let keyboards = Submenu::new("Keyboard", true);
         let unpinned = model.keyboards.iter().all(|choice| !choice.pinned);
-        keyboards
-            .append(&CheckMenuItem::with_id(MOST_RECENT, "Most recently active", true, unpinned, None))
-            .expect("a new item can be added to a new menu");
+        add_to(&keyboards, &CheckMenuItem::with_id(MOST_RECENT, "Most recently active", true, unpinned, None));
         for choice in &model.keyboards {
             let id = format!("{KEYBOARD}{}", choice.id);
-            keyboards
-                .append(&CheckMenuItem::with_id(id, &choice.name, true, choice.pinned, None))
-                .expect("a new item can be added to a new menu");
+            add_to(&keyboards, &CheckMenuItem::with_id(id, &choice.name, true, choice.pinned, None));
         }
         add(&menu, &keyboards);
     }
-    if let Some((swap_sides, correction)) = model.settings {
-        add(&menu, &CheckMenuItem::with_id(SWAP_SIDES, "Swap left and right", true, swap_sides, None));
-        add(&menu, &CheckMenuItem::with_id(CORRECTION, "Correct for the LiPo curve", true, correction, None));
+    if let Some(keyboard) = &model.keyboard {
+        if !keyboard.layouts.is_empty() {
+            let claws = Submenu::new("Claws", true);
+            for &(left, right) in &keyboard.layouts {
+                let id = format!("{SIDES}{left}:{right}:{}", keyboard.id);
+                let label = format!("Left: {}, right: {}", half_name(left), half_name(right));
+                add_to(&claws, &CheckMenuItem::with_id(id, label, true, keyboard.sides == (left, right), None));
+            }
+            add(&menu, &claws);
+        }
+        let id = format!("{CORRECTION}{}", keyboard.id);
+        add(&menu, &CheckMenuItem::with_id(id, "Correct for the LiPo curve", true, keyboard.correction, None));
     }
     add(&menu, &CheckMenuItem::with_id(SHOW_LAYER, "Show the layer on the crab", true, model.show_layer, None));
     if model.setup_hint {
@@ -121,6 +142,20 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
     menu
 }
 
+/// The command behind a menu id that names a keyboard.
+fn keyboard_command(id: &str) -> Option<Command> {
+    if let Some(keyboard) = id.strip_prefix(KEYBOARD) {
+        return Some(Command::Pin(Some(keyboard.to_owned())));
+    }
+    if let Some(keyboard) = id.strip_prefix(CORRECTION) {
+        return Some(Command::ToggleCorrection { id: keyboard.to_owned() });
+    }
+    let mut fields = id.strip_prefix(SIDES)?.splitn(3, ':');
+    let left = fields.next()?.parse().ok()?;
+    let right = fields.next()?.parse().ok()?;
+    Some(Command::SetSides { id: fields.next()?.to_owned(), left, right })
+}
+
 fn open_in_browser(url: &str) {
     let opener = if cfg!(windows) { "explorer" } else { "open" };
     if let Err(error) = std::process::Command::new(opener).arg(url).spawn() {
@@ -131,8 +166,11 @@ fn open_in_browser(url: &str) {
 struct App {
     model: Model,
     tray: Option<TrayIcon>,
-    /// What the tray currently shows.
-    shown: Option<View>,
+    // What the tray currently shows. Each is set only once the tray took it,
+    // so a refused update is tried again at the next refresh.
+    icon: Option<icon::Icon>,
+    tooltip: Option<String>,
+    menu: Option<model::Menu>,
     login: Option<AutoLaunch>,
 }
 
@@ -145,23 +183,24 @@ impl App {
             return;
         };
         let view = self.model.view(unix_now());
-        let shown = self.shown.as_ref();
 
-        if shown.map(|shown| shown.icon) != Some(view.icon)
-            && let Err(error) = tray.set_icon(Some(tray_image(&view.icon)))
-        {
-            eprintln!("blueclaw: cannot update the icon: {error}");
+        if self.icon != Some(view.icon) {
+            match tray.set_icon(Some(tray_image(&view.icon))) {
+                Ok(()) => self.icon = Some(view.icon),
+                Err(error) => eprintln!("blueclaw: cannot update the icon: {error}"),
+            }
         }
-        if shown.map(|shown| &shown.tooltip) != Some(&view.tooltip)
-            && let Err(error) = tray.set_tooltip(Some(&view.tooltip))
-        {
-            eprintln!("blueclaw: cannot update the tooltip: {error}");
+        if self.tooltip.as_ref() != Some(&view.tooltip) {
+            match tray.set_tooltip(Some(&view.tooltip)) {
+                Ok(()) => self.tooltip = Some(view.tooltip),
+                Err(error) => eprintln!("blueclaw: cannot update the tooltip: {error}"),
+            }
         }
-        if rebuild_menu || shown.map(|shown| &shown.menu) != Some(&view.menu) {
+        if rebuild_menu || self.menu.as_ref() != Some(&view.menu) {
             let start_at_login = self.login.as_ref().and_then(|login| login.is_enabled().ok());
             tray.set_menu(Some(Box::new(build_menu(&view.menu, start_at_login))));
+            self.menu = Some(view.menu);
         }
-        self.shown = Some(view);
     }
 
     fn toggle_start_at_login(&self) {
@@ -183,12 +222,10 @@ impl App {
             QUIT => return event_loop.exit(),
             GUIDE => return open_in_browser(SETUP_GUIDE),
             START_AT_LOGIN => return self.toggle_start_at_login(),
-            SWAP_SIDES => Command::ToggleSwapSides,
-            CORRECTION => Command::ToggleCorrection,
             SHOW_LAYER => Command::ToggleShowLayer,
             MOST_RECENT => Command::Pin(None),
-            _ => match id.strip_prefix(KEYBOARD) {
-                Some(keyboard) => Command::Pin(Some(keyboard.to_owned())),
+            _ => match keyboard_command(id) {
+                Some(command) => command,
                 None => return,
             },
         };
@@ -236,10 +273,7 @@ impl ApplicationHandler<UserEvent> for App {
 
 fn tray() -> Result<(), Box<dyn std::error::Error>> {
     let (config_path, history_path) = config::paths().ok_or("the OS reports no per-user data directory")?;
-    let config = Config::load(&config_path).unwrap_or_else(|error| {
-        eprintln!("blueclaw: ignoring {}: {error}", config_path.display());
-        Config::default()
-    });
+    let config = Config::load_or_set_aside(&config_path);
     let history = History::load(history_path)?;
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
@@ -255,6 +289,9 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
     MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
+    // Clicks and pointer moves over the icon are not used. Without a handler
+    // they pile up in a queue nobody reads.
+    TrayIconEvent::set_event_handler(Some(|_| {}));
     let proxy = event_loop.create_proxy();
     std::thread::spawn(move || {
         ble::run(move |event| {
@@ -263,7 +300,7 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let model = Model::new(config, config_path, history);
-    let mut app = App { model, tray: None, shown: None, login: login_item() };
+    let mut app = App { model, tray: None, icon: None, tooltip: None, menu: None, login: login_item() };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -299,5 +336,28 @@ fn main() -> ExitCode {
             eprintln!("blueclaw: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_ids_carry_the_keyboard_even_when_its_id_has_colons() {
+        // A Windows device id.
+        let keyboard = "BluetoothLE#BluetoothLE00:1a:7d:da:71:13-dd:d6:8c:fd:f9:fa";
+        assert_eq!(
+            keyboard_command(&format!("{SIDES}peripheral0:central:{keyboard}")),
+            Some(Command::SetSides { id: keyboard.into(), left: Source::Peripheral(0), right: Source::Central })
+        );
+        assert_eq!(
+            keyboard_command(&format!("{CORRECTION}{keyboard}")),
+            Some(Command::ToggleCorrection { id: keyboard.into() })
+        );
+        assert_eq!(keyboard_command(&format!("{KEYBOARD}{keyboard}")), Some(Command::Pin(Some(keyboard.into()))));
+        assert_eq!(keyboard_command("sides:left:right:kbd"), None);
+        assert_eq!(keyboard_command("sides:central"), None);
+        assert_eq!(keyboard_command(QUIT), None);
     }
 }
