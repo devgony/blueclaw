@@ -12,9 +12,9 @@ type Samples = HashMap<String, HashMap<Source, Vec<Sample>>>;
 pub struct History {
     path: PathBuf,
     samples: Samples,
-    /// The file ends in the middle of a line: the next line must start on a
-    /// new one.
-    unterminated: bool,
+    /// Where the last whole line ends, when a cut-off one follows it: the
+    /// file is shortened to here before the next line is added.
+    cut_at: Option<u64>,
 }
 
 /// `at <tab> device <tab> source <tab> raw`.
@@ -38,20 +38,22 @@ fn push(samples: &mut Samples, device: &str, source: Source, sample: Sample) {
 
 impl History {
     /// Reads the log at `path`; a log that does not exist yet is empty. Lines
-    /// that do not parse (a write cut short, a hand edit, stray bytes) are
-    /// skipped.
+    /// that do not parse (a hand edit, stray bytes) are skipped, and so is a
+    /// last line without its newline: a write cut short can leave `60` as a
+    /// perfectly readable `6`.
     pub fn load(path: PathBuf) -> io::Result<Self> {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
+        let whole_lines = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |newline| newline + 1);
         let mut samples = Samples::new();
-        for (device, source, sample) in String::from_utf8_lossy(&bytes).lines().filter_map(parse) {
+        for (device, source, sample) in String::from_utf8_lossy(&bytes[..whole_lines]).lines().filter_map(parse) {
             push(&mut samples, device, source, sample);
         }
-        let unterminated = bytes.last().is_some_and(|&last| last != b'\n');
-        Ok(Self { path, samples, unterminated })
+        let cut_at = (whole_lines < bytes.len()).then_some(whole_lines as u64);
+        Ok(Self { path, samples, cut_at })
     }
 
     /// Readings of one half, oldest first.
@@ -71,11 +73,11 @@ impl History {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        if self.unterminated {
-            writeln!(file)?;
-            self.unterminated = false;
+        if let Some(whole_lines) = self.cut_at {
+            OpenOptions::new().write(true).open(&self.path)?.set_len(whole_lines)?;
+            self.cut_at = None;
         }
+        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
         writeln!(file, "{}\t{device}\t{source}\t{}", sample.at, sample.raw)?;
         push(&mut self.samples, device, source, sample);
         Ok(true)
@@ -137,11 +139,13 @@ mod tests {
     }
 
     #[test]
-    fn a_line_cut_short_does_not_swallow_the_next_reading() {
+    fn a_line_cut_short_is_dropped_for_good() {
         let path = scratch("cut");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "5\tkbd\tcentral\t70\n6\tkbd\tcent").unwrap();
+        // The last write was `6<tab>kbd<tab>central<tab>60` and lost its end.
+        fs::write(&path, "5\tkbd\tcentral\t70\n6\tkbd\tcentral\t6").unwrap();
         let mut history = History::load(path.clone()).unwrap();
+        assert_eq!(history.samples("kbd", Source::Central), [Sample { at: 5, raw: 70 }]);
         assert!(history.record("kbd", Source::Central, Sample { at: 7, raw: 69 }).unwrap());
         assert!(history.record("kbd", Source::Central, Sample { at: 8, raw: 68 }).unwrap());
 
