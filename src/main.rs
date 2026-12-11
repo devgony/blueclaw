@@ -276,9 +276,14 @@ mod taskbar {
 }
 
 /// Registers this executable to start when the user logs in, for this user
-/// only. `None` when the OS will not say where the executable is.
+/// only. `None` when the OS will not say where the executable is, or when
+/// that is in the Nix store: such a path belongs to one version, and the
+/// login item would go on starting it after an upgrade.
 fn login_item() -> Option<AutoLaunch> {
     let executable = std::env::current_exe().ok()?;
+    if executable.starts_with("/nix/store") {
+        return None;
+    }
     let login = AutoLaunchBuilder::new()
         .set_app_name("blueclaw")
         .set_app_path(executable.to_str()?)
