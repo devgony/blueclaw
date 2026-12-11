@@ -11,8 +11,8 @@ use bluest::btuuid::characteristics::{BATTERY_LEVEL, MANUFACTURER_NAME_STRING};
 use bluest::btuuid::descriptors::CHARACTERISTIC_USER_DESCRIPTION;
 use bluest::btuuid::services::{BATTERY, DEVICE_INFORMATION};
 use bluest::{Adapter, Characteristic, ConnectionEvent, Device};
-use futures_lite::StreamExt;
 use futures_lite::future::poll_once;
+use futures_lite::{Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -59,7 +59,7 @@ pub enum Event {
         live: bool,
     },
     /// From the firmware module. `None` for a format this build does not
-    /// know.
+    /// know, or for a state whose changes the keyboard does not notify.
     Module {
         id: String,
         state: Option<module::State>,
@@ -255,73 +255,98 @@ fn level(value: &[u8]) -> Option<u8> {
 /// missed. The task returns whether a notification ever arrived: a
 /// subscription that stops after delivering means the session is over, one
 /// that never delivered leaves the reading it took.
+///
+/// `unfollowed` is for a value that is wrong to show once it cannot be
+/// followed: it is sent in place of a reading the keyboard will not notify
+/// changes of, and after one whose notifications stopped before any arrived.
 fn watch(
     tasks: &mut JoinSet<bool>,
     id: String,
     what: String,
     characteristic: Characteristic,
     events: mpsc::UnboundedSender<Event>,
+    unfollowed: Option<Event>,
     decode: impl Fn(&[u8], bool) -> Option<Event> + Send + 'static,
 ) {
     tasks.spawn(async move {
-        let mut updates = match characteristic.notify().await {
+        let updates = match characteristic.notify().await {
             Ok(updates) => Some(updates),
             Err(error) => {
                 eprintln!("blueclaw: {id}: {what}: no notifications: {error}");
                 None
             }
         };
-        let mut last = match characteristic.read().await {
-            Ok(value) => {
-                if let Some(event) = decode(&value, false) {
-                    let _ = events.send(event);
-                }
-                Some(value)
-            }
+        let first = match characteristic.read().await {
+            Ok(value) => Some(value),
             Err(error) => {
                 eprintln!("blueclaw: {id}: {what}: cannot read: {error}");
                 None
             }
         };
-        let Some(updates) = &mut updates else {
-            return false;
-        };
-
-        // Notifications that queued up during the read are older than its
-        // answer or repeat it. Only the last of them can be news, and the
-        // ones before it must not be replayed after the reading.
-        let mut queued = None;
-        while let Some(Some(Ok(value))) = poll_once(updates.next()).await {
-            queued = Some(value);
-        }
-        let mut delivered = queued.is_some();
-        if let Some(value) = queued
-            && last.as_ref() != Some(&value)
-        {
-            if let Some(event) = decode(&value, true) {
-                let _ = events.send(event);
-            }
-            last = Some(value);
-        }
-
-        while let Some(Ok(value)) = updates.next().await {
-            delivered = true;
-            // ZMK repeats itself; only changes are worth redrawing for.
-            let event = if last.as_ref() == Some(&value) {
-                Some(Event::Heard { id: id.clone() })
-            } else {
-                let event = decode(&value, true);
-                last = Some(value);
-                event
-            };
-            if let Some(event) = event
-                && events.send(event).is_err()
-            {
-                break;
-            }
-        }
-        delivered
+        relay(&id, first, updates, &events, unfollowed, decode).await
     });
+}
+
+/// The part of [`watch`] that comes after subscribing and reading: `first` is
+/// the reading, if it could be taken, and `updates` the notifications, if the
+/// keyboard agreed to send them.
+async fn relay<E>(
+    id: &str,
+    first: Option<Vec<u8>>,
+    updates: Option<impl Stream<Item = std::result::Result<Vec<u8>, E>> + Unpin>,
+    events: &mpsc::UnboundedSender<Event>,
+    unfollowed: Option<Event>,
+    decode: impl Fn(&[u8], bool) -> Option<Event>,
+) -> bool {
+    let reading = first.as_deref().and_then(|value| decode(value, false));
+    let Some(mut updates) = updates else {
+        if let Some(event) = unfollowed.or(reading) {
+            let _ = events.send(event);
+        }
+        return false;
+    };
+    if let Some(event) = reading {
+        let _ = events.send(event);
+    }
+    let mut last = first;
+
+    // Notifications that queued up during the read are older than its
+    // answer or repeat it. Only the last of them can be news, and the
+    // ones before it must not be replayed after the reading.
+    let mut queued = None;
+    while let Some(Some(Ok(value))) = poll_once(updates.next()).await {
+        queued = Some(value);
+    }
+    let mut delivered = queued.is_some();
+    if let Some(value) = queued
+        && last.as_ref() != Some(&value)
+    {
+        if let Some(event) = decode(&value, true) {
+            let _ = events.send(event);
+        }
+        last = Some(value);
+    }
+
+    while let Some(Ok(value)) = updates.next().await {
+        delivered = true;
+        // ZMK repeats itself; only changes are worth redrawing for.
+        let event = if last.as_ref() == Some(&value) {
+            Some(Event::Heard { id: id.to_owned() })
+        } else {
+            let event = decode(&value, true);
+            last = Some(value);
+            event
+        };
+        if let Some(event) = event
+            && events.send(event).is_err()
+        {
+            break;
+        }
+    }
+    if !delivered && let Some(event) = unfollowed {
+        let _ = events.send(event);
+    }
+    delivered
 }
 
 /// Starts a task per characteristic of keyboard `id`.
@@ -343,6 +368,7 @@ fn watch_all(
             source.to_string(),
             characteristic,
             events.clone(),
+            None,
             move |value, live| {
                 level(value).map(|raw| Event::Level {
                     id: owner.clone(),
@@ -361,6 +387,12 @@ fn watch_all(
             "module state".into(),
             characteristic,
             events.clone(),
+            // The layer and the output change by the second.
+            Some(Event::Module {
+                id: owner.clone(),
+                state: None,
+                live: false,
+            }),
             move |value, live| {
                 Some(Event::Module {
                     id: owner.clone(),
@@ -648,6 +680,67 @@ mod tests {
         // A ZMK build with its own manufacturer name.
         assert!(is_zmk(Some(b"Acme"), true, false));
         assert!(is_zmk(None, false, true));
+    }
+
+    const STATE: [u8; 4] = [1, 2, 0, 3];
+
+    fn module_event(state: Option<module::State>, live: bool) -> Event {
+        Event::Module {
+            id: "kbd".into(),
+            state,
+            live,
+        }
+    }
+
+    /// Runs `relay` on a module `state` reading and the notifications after
+    /// it, which then end: whether any arrived, and the events sent.
+    fn relayed(
+        updates: Option<Vec<std::result::Result<Vec<u8>, ()>>>,
+        unfollowed: Option<Event>,
+    ) -> (bool, Vec<Event>) {
+        let (events, mut sent) = mpsc::unbounded_channel();
+        let delivered = futures_lite::future::block_on(relay(
+            "kbd",
+            Some(STATE.to_vec()),
+            updates.map(futures_lite::stream::iter),
+            &events,
+            unfollowed,
+            |value, live| Some(module_event(module::State::decode(value), live)),
+        ));
+        let sent = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        (delivered, sent)
+    }
+
+    #[test]
+    fn a_reading_that_cannot_be_followed_is_kept_or_taken_back_as_asked() {
+        let state = module::State::decode(&STATE);
+        assert!(state.is_some());
+        let reading = module_event(state, false);
+        let unknown = module_event(None, false);
+
+        // Asked for nothing (a battery level): the reading stays.
+        assert_eq!(relayed(None, None), (false, vec![reading.clone()]));
+        // The keyboard refused to notify: `unknown` instead, and still one
+        // event, which `probe` counts among the first readings.
+        assert_eq!(
+            relayed(None, Some(unknown.clone())),
+            (false, vec![unknown.clone()])
+        );
+        // Notifications that stop before any arrived take the reading back.
+        assert_eq!(
+            relayed(Some(vec![Err(())]), Some(unknown.clone())),
+            (false, vec![reading.clone(), unknown.clone()])
+        );
+
+        // One that arrived makes the stop the end of the session instead. A
+        // failure queued before it (macOS repeats a failed read there) does
+        // not end the watch.
+        let changed = [1, 2, 0, 4];
+        let news = module_event(module::State::decode(&changed), true);
+        assert_eq!(
+            relayed(Some(vec![Err(()), Ok(changed.to_vec())]), Some(unknown)),
+            (true, vec![reading, news])
+        );
     }
 
     #[test]
