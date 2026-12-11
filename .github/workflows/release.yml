@@ -1,0 +1,252 @@
+name: Release
+
+# Publishes the version in Cargo.toml once its release notes land on main,
+# which is what merging a "Prepare release" pull request does.
+#
+# Run by hand it is a rehearsal: everything is built, nothing is published.
+on:
+  push:
+    branches: [main]
+    paths:
+      - release-notes/v*.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Named, bash runs with pipefail; left to the default it does not.
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Decide whether this is a release
+        id: plan
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::notice::Rehearsal of v$version: built, not published."
+          elif [ ! -f "release-notes/v$version.md" ]; then
+            echo "::notice::No release notes for v$version: nothing to release."
+          else
+            # 2 says that there is no such tag; anything else but 0, that
+            # the question was not answered.
+            tagged=0
+            git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || tagged=$?
+            case $tagged in
+            0) echo "::notice::v$version is already released." ;;
+            2) publish=true ;;
+            *)
+              echo "::error::Cannot tell whether v$version is already tagged."
+              exit 1
+              ;;
+            esac
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      - name: Read the release notes
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          packaging/release-notes.sh "$VERSION" > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.plan.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: notes.md
+          if-no-files-found: error
+
+  # Builds the archives, then installs and starts them.
+  package:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/package.yml
+
+  github:
+    name: GitHub release
+    needs: [plan, package]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    # One run at a time publishes a version.
+    concurrency:
+      group: release-v${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+      - name: Tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          # In steps that can each be repeated, so that a run that was cut
+          # off is picked up where it stopped when its job is run again.
+          if state=$(gh release view "$tag" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"' 2>lookup.log); then
+            case "$state" in
+            "true $GITHUB_SHA")
+              echo "::notice::Resuming the draft of $tag."
+              ;;
+            "false $GITHUB_SHA")
+              # Published by an earlier attempt of this job. A published
+              # release is not touched again: it has to be what this run built.
+              tagged=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+              published=$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq '.assets[] | "\(.digest)  \(.name)"' | sort)
+              built=$(cd dist && sha256sum -- * | sed 's/^/sha256:/' | sort)
+              if [ "$tagged" != "$GITHUB_SHA" ] || [ "$published" != "$built" ]; then
+                echo "::error::$tag is already published, and not as this run built it."
+                exit 1
+              fi
+              echo "::notice::$tag is already published from this commit."
+              exit 0
+              ;;
+            *)
+              echo "::error::A release $tag already exists for another commit ($state)."
+              exit 1
+              ;;
+            esac
+          elif grep -q 'release not found' lookup.log; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "blueclaw $tag" --notes-file notes.md
+          else
+            cat lookup.log >&2
+            exit 1
+          fi
+          gh release upload "$tag" dist/* --clobber
+          gh release edit "$tag" --draft=false
+
+  homebrew:
+    name: Homebrew cask
+    needs: [plan, package, github]
+    # A rehearsal renders the cask and stops there.
+    if: ${{ !cancelled() && needs.package.result == 'success' && (needs.github.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      RELEASED: ${{ needs.github.result == 'success' }}
+      # Only whether there is a key: the key itself goes to the one step that
+      # pushes, not to the scripts of the commit being rehearsed.
+      HAS_TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-macOS
+          path: dist
+      - name: Render the cask
+        run: |
+          packaging/cask.sh "$VERSION" "dist/blueclaw-$VERSION-macos-universal.zip" > blueclaw.rb
+          cat blueclaw.rb
+      - name: Keep the cask of a rehearsal
+        if: env.RELEASED != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cask
+          path: blueclaw.rb
+          if-no-files-found: error
+      - name: Say why the tap is left alone
+        if: env.RELEASED == 'true' && env.HAS_TAP_KEY != 'true'
+        run: echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set, devgony/homebrew-tap was not updated. See RELEASING.md."
+      - name: Check out the tap
+        if: env.RELEASED == 'true' && env.HAS_TAP_KEY == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: devgony/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Publish the cask
+        if: env.RELEASED == 'true' && env.HAS_TAP_KEY == 'true'
+        working-directory: tap
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            # This job may be run again long after its release, and another
+            # release may be pushing right now: a newer cask stays.
+            current=$(sed -n 's/^  version "\(.*\)"$/\1/p' Casks/blueclaw.rb 2>/dev/null || true)
+            newest=$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -1)
+            if [ -n "$current" ] && [ "$current" != "$VERSION" ] && [ "$newest" = "$current" ]; then
+              echo "::notice::The tap already has blueclaw $current, newer than $VERSION: left as it is."
+              exit 0
+            fi
+            mkdir -p Casks
+            cp ../blueclaw.rb Casks/blueclaw.rb
+            git add Casks/blueclaw.rb
+            git diff --cached --quiet || git commit -m "blueclaw $VERSION"
+            if git push; then
+              exit 0
+            fi
+            echo "Push $attempt was refused: starting over from what the tap has now."
+            git fetch origin
+            git reset --hard "origin/$(git branch --show-current)"
+          done
+          echo "::error::The cask could not be pushed to the tap."
+          exit 1
+
+  winget:
+    name: winget manifest
+    needs: [plan, github]
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+    steps:
+      - name: Check what winget-releaser needs
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          package=repos/microsoft/winget-pkgs/contents/manifests/d/devgony/blueclaw
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::warning::WINGET_TOKEN is not set, nothing was submitted to winget. See RELEASING.md."
+          elif error=$(gh api "$package" --silent 2>&1); then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          elif grep -q 'HTTP 404' <<<"$error"; then
+            echo "::warning::devgony.blueclaw is not in winget yet, its first version is submitted by hand. See RELEASING.md."
+          else
+            # Not an answer: failing keeps this job among those to run again.
+            echo "$error" >&2
+            exit 1
+          fi
+      - if: steps.ready.outputs.go == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: devgony.blueclaw
+          version: ${{ needs.plan.outputs.version }}
+          release-tag: v${{ needs.plan.outputs.version }}
+          installers-regex: '-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
+
+  nix:
+    name: Nix flake
+    needs: [plan, package, github]
+    # Released: the flake as users get it, at the tag. Rehearsed: this checkout.
+    if: ${{ !cancelled() && needs.package.result == 'success' && (needs.github.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - if: needs.github.result == 'success'
+        run: nix build "github:$GITHUB_REPOSITORY/v$VERSION" --print-build-logs
+      - if: needs.github.result != 'success'
+        run: nix build --print-build-logs

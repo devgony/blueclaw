@@ -1,0 +1,100 @@
+name: Prepare release
+
+# Opens the pull request of the next release: the raised version and the
+# release notes to fill in. Merging it is what releases (see release.yml).
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Part of the version to raise
+        type: choice
+        options:
+          - major
+          - minor
+          - patch
+        default: minor
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+defaults:
+  run:
+    # Named, bash runs with pipefail; left to the default it does not.
+    shell: bash
+
+jobs:
+  prepare:
+    name: Open the release pull request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Releases are cut from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow on main, not on $GITHUB_REF_NAME."
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          # The whole history and its tags: the notes list what is new.
+          fetch-depth: 0
+      - name: Raise the version and draft the notes
+        id: draft
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          version=$(packaging/prepare-release.sh "$BUMP")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.draft.outputs.version }}
+        run: |
+          branch="release/v$VERSION"
+          notes="release-notes/v$VERSION.md"
+
+          # 2 says that there is no such branch; anything else but 0, that
+          # the question was not answered.
+          pushed=0
+          git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null || pushed=$?
+          case $pushed in
+          0)
+            # An earlier run got this far and no further. Someone may have
+            # written notes on its branch since: it is left as it is.
+            git fetch --quiet origin "refs/heads/$branch"
+            prepared=$(git show "FETCH_HEAD:Cargo.toml")
+            if ! git cat-file -e "FETCH_HEAD:$notes" || ! grep -qx "version = \"$VERSION\"" <<<"$prepared"; then
+              echo "::error::$branch exists, but does not hold the release of v$VERSION. Delete it and run this again."
+              exit 1
+            fi
+            echo "::notice::$branch already exists: opening its pull request without changing it."
+            ;;
+          2)
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git add Cargo.toml Cargo.lock "$notes"
+            git commit -m "chore(release): v$VERSION"
+            git push origin "$branch"
+            ;;
+          *)
+            echo "::error::Cannot tell whether $branch already exists."
+            exit 1
+            ;;
+          esac
+
+          open=$(gh pr list --head "$branch" --base main --state open --json url,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .url')
+          if [ -n "$open" ]; then
+            echo "::error::The release of v$VERSION is already being prepared: $open"
+            exit 1
+          fi
+          gh pr create --base main --head "$branch" --title "Release v$VERSION" --body-file - <<EOF
+          Releases blueclaw v$VERSION.
+
+          1. [Write the release notes]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/edit/$branch/$notes) in \`$notes\`. HTML comments and sections left empty are dropped when the notes are published.
+          2. Merge this pull request.
+
+          Merging publishes v$VERSION as a GitHub release with the macOS and Windows builds, then updates the Homebrew cask, submits the winget manifest and builds the Nix flake at the new tag. Nothing is published while the notes are still the untouched template.
+
+          To call the release off, close this pull request and delete its branch.
+          EOF
