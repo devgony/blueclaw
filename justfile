@@ -67,6 +67,11 @@ icons out="target/icons.png":
 bundle: build
     cargo packager --release {{ if os() == "macos" { "--formats app" } else { "" } }}
 
+# Build what a release ships: a universal .app in a zip on macOS, an installer on Windows.
+[group('app')]
+dist:
+    bash packaging/dist.sh
+
 # Fetch dependencies from the keyboard's west manifest. Start Docker Desktop yourself if needed.
 [group('firmware')]
 [unix]

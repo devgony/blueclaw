@@ -1,0 +1,3 @@
+# The shell scripts also run on Windows, under Git Bash: CRLF breaks them.
+* text=auto eol=lf
+*.png binary
