@@ -329,6 +329,11 @@ impl Model {
         let focus = keyboard
             .state
             .map(|state| (state, module::focus(state, keyboard.host_profile)));
+        // Only the host receiving BLE input gets live layer notifications.
+        let live_layer = match focus {
+            Some((state, Focus::Here)) => Some(state.layer),
+            _ => None,
+        };
         // The selected BLE slot can change even with USB active or no output.
         // A missing host-profile reading is not evidence of a mismatch.
         let icon = match (focus, keyboard.host_profile) {
@@ -339,27 +344,28 @@ impl Model {
                 left: left_percent,
                 right: right_percent,
                 thresholds: self.config.thresholds,
-                layer: match focus {
-                    Some((state, Focus::Here)) if self.config.show_layer && state.layer != 0 => {
-                        Some(state.layer)
-                    }
-                    _ => None,
-                },
+                layer: live_layer.filter(|&layer| self.config.show_layer && layer != 0),
             },
         };
 
         let mut lines = vec![keyboard.name.clone(), left_line, right_line];
         if let Some((state, focus)) = focus {
             let profile = state.profile;
-            lines.push(match focus {
-                Focus::Here => format!("Profile {profile} — typing on this device"),
-                Focus::Elsewhere => format!("Profile {profile} — typing on another device"),
-                Focus::Unknown => format!(
-                    "Bluetooth output: profile {profile} — this device’s profile is unknown"
-                ),
-                Focus::Usb => format!("Typing over USB (profile {profile} selected)"),
-                Focus::Nowhere => format!("No output connected (profile {profile} selected)"),
-            });
+            let slot_hint = if profile == 0 { " (first slot)" } else { "" };
+            let route = match focus {
+                Focus::Here => "typing on this device",
+                Focus::Elsewhere => "typing on another device",
+                Focus::Unknown => "Bluetooth output; this device’s slot is unknown",
+                Focus::Usb => "typing over USB",
+                Focus::Nowhere => "no output connected",
+            };
+            lines.push(format!(
+                "Selected Bluetooth profile {profile}{slot_hint} — {route}"
+            ));
+        }
+        if let Some(layer) = live_layer {
+            let meaning = if layer == 0 { "base" } else { "highest active" };
+            lines.push(format!("Layer {layer} ({meaning})"));
         }
 
         let short =
@@ -687,29 +693,43 @@ mod tests {
         connect(&mut model, "kbd");
         read(&mut model, "kbd", Source::Central, 100);
 
-        // Typing to this host on layer 2.
-        module_state(&mut model, [1, 2, 0, 2], Some(0));
+        // Keymap layer 1 and BT_SEL 0 keep those same numbers in the tray.
+        module_state(&mut model, [1, 2, 0, 1], Some(0));
         let view = model.view(0);
-        assert_eq!(view.icon, battery(Some(100), None, Some(2)));
-        assert_eq!(view.menu.lines[3], "Profile 0 — typing on this device");
-        assert_eq!(view.tooltip, "KBD — L 100% · R – · layer 2");
+        assert_eq!(view.icon, battery(Some(100), None, Some(1)));
+        assert_eq!(
+            &view.menu.lines[3..],
+            [
+                "Selected Bluetooth profile 0 (first slot) — typing on this device",
+                "Layer 1 (highest active)",
+            ]
+        );
+        assert_eq!(view.tooltip, "KBD — L 100% · R – · layer 1");
 
-        // The base layer gets no badge.
+        // The base layer is still named in the menu, but gets no badge.
         module_state(&mut model, [1, 2, 0, 0], Some(0));
-        assert_eq!(model.view(0).icon, battery(Some(100), None, None));
+        let view = model.view(0);
+        assert_eq!(view.icon, battery(Some(100), None, None));
+        assert_eq!(view.menu.lines[4], "Layer 0 (base)");
 
         // Typing to the host on profile 1: this host only watches.
         module_state(&mut model, [1, 2, 1, 2], Some(0));
         let view = model.view(0);
         assert_eq!(view.icon, Icon::OtherProfile(1));
         assert_eq!(view.tooltip, "KBD — L 100% · R – · profile 1 selected");
-        assert_eq!(view.menu.lines[3], "Profile 1 — typing on another device");
+        assert_eq!(
+            &view.menu.lines[3..],
+            ["Selected Bluetooth profile 1 — typing on another device"]
+        );
 
         // Plugged in: keys go over USB even though this host's profile is selected.
         module_state(&mut model, [1, 1, 0, 2], Some(0));
         let view = model.view(0);
         assert_eq!(view.icon, battery(Some(100), None, None));
-        assert_eq!(view.menu.lines[3], "Typing over USB (profile 0 selected)");
+        assert_eq!(
+            &view.menu.lines[3..],
+            ["Selected Bluetooth profile 0 (first slot) — typing over USB"]
+        );
 
         // A format from newer firmware: battery only.
         module_state(&mut model, [9, 2, 0, 2], Some(0));
@@ -726,8 +746,10 @@ mod tests {
         module_state(&mut model, [1, 2, 0, 3], Some(0));
         assert_eq!(model.view(0).icon, battery(Some(100), None, Some(3)));
         model.run(Command::ToggleShowLayer).unwrap();
-        assert_eq!(model.view(0).icon, battery(Some(100), None, None));
-        assert!(!model.view(0).menu.show_layer);
+        let view = model.view(0);
+        assert_eq!(view.icon, battery(Some(100), None, None));
+        assert!(!view.menu.show_layer);
+        assert_eq!(view.menu.lines[4], "Layer 3 (highest active)");
         module_state(&mut model, [1, 2, 0, 3], Some(1));
         assert_eq!(
             model.view(0).icon,
@@ -753,8 +775,8 @@ mod tests {
         let view = model.view(0);
         assert_eq!(view.icon, battery(Some(100), None, None));
         assert_eq!(
-            view.menu.lines[3],
-            "Bluetooth output: profile 12 — this device’s profile is unknown"
+            &view.menu.lines[3..],
+            ["Selected Bluetooth profile 12 — Bluetooth output; this device’s slot is unknown"]
         );
         model.apply(
             Event::HostProfile {
@@ -765,12 +787,17 @@ mod tests {
         );
         assert_eq!(model.view(0).icon, Icon::OtherProfile(12));
 
-        for transport in [0, 1] {
+        for (transport, route) in [(0, "no output connected"), (1, "typing over USB")] {
             module_state(&mut model, [1, transport, 3, 4], Some(0));
+            let view = model.view(0);
             assert_eq!(
-                model.view(0).icon,
+                view.icon,
                 Icon::OtherProfile(3),
                 "selected slot is known even without BLE output"
+            );
+            assert_eq!(
+                &view.menu.lines[3..],
+                [format!("Selected Bluetooth profile 3 — {route}")]
             );
             module_state(&mut model, [1, transport, 0, 4], Some(0));
             assert_eq!(model.view(0).icon, battery(Some(100), None, None));
