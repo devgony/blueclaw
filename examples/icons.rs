@@ -20,7 +20,7 @@ const CELL: u32 = 150;
 const MARGIN: u32 = 14;
 const BACKGROUNDS: [[u8; 3]; 2] = [[236, 236, 236], [38, 38, 40]];
 
-fn states() -> [Icon; 13] {
+fn states() -> [Icon; 14] {
     let thresholds = Thresholds::default();
     let battery = |left, right, layer| Icon::Battery { left, right, thresholds, layer };
     [
@@ -29,6 +29,7 @@ fn states() -> [Icon; 13] {
         battery(Some(100), Some(100), None),
         // Ordinary ZMK fallback: only battery readings, no firmware badge.
         battery(Some(75), Some(40), None),
+        battery(Some(70), Some(15), None),
         battery(Some(21), Some(20), None),
         battery(Some(11), Some(10), None),
         battery(Some(0), None, None),

@@ -1,7 +1,10 @@
 //! The tray icon: just two pincers, each filled from the wrist up with the
 //! charge of one half.
 
-use tiny_skia::{FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapMut, Rect, Stroke, Transform};
+mod artwork;
+
+use artwork::Artwork;
+use tiny_skia::{BlendMode, FillRule, Paint, Pixmap, PixmapMut, Rect, Transform};
 
 use crate::config::Thresholds;
 
@@ -24,7 +27,8 @@ const YELLOW: [u8; 3] = [255, 215, 40];
 const RED: [u8; 3] = [255, 69, 58];
 const GRAY: [u8; 3] = [148; 3];
 const KEYLINE: [u8; 3] = [28; 3];
-const EMPTY_ALPHA: u8 = 136;
+// Just enough shade to distinguish the uncharged part from white on a light menu bar.
+const EMPTY_ALPHA: u8 = 36;
 
 /// 3x5 digits, one row per byte, most significant of the three bits on the left.
 const DIGITS: [[u8; 5]; 10] = [
@@ -46,40 +50,6 @@ fn paint(colour: [u8; 3], alpha: u8) -> Paint<'static> {
     paint
 }
 
-/// One pincer in a unit box, y pointing down. The two round fingertips are
-/// separated by a scoop wide enough to stay open on a 16 px tray icon.
-const PINCER: [[f32; 6]; 11] = [
-    // From the heel of the palm around the taller, inward-leaning finger.
-    [0.20, 0.99, 0.03, 0.85, 0.02, 0.67],
-    [0.01, 0.52, 0.02, 0.41, 0.08, 0.30],
-    [0.16, 0.15, 0.31, 0.01, 0.51, 0.01],
-    [0.66, 0.01, 0.79, 0.06, 0.80, 0.14],
-    [0.81, 0.20, 0.75, 0.24, 0.66, 0.26],
-    // Back into the scoop and out over the shorter, pill-shaped thumb.
-    [0.53, 0.29, 0.43, 0.38, 0.43, 0.46],
-    [0.43, 0.53, 0.47, 0.58, 0.55, 0.58],
-    [0.65, 0.58, 0.70, 0.50, 0.79, 0.47],
-    [0.89, 0.44, 0.98, 0.48, 0.98, 0.57],
-    [0.98, 0.70, 0.88, 0.84, 0.76, 0.91],
-    [0.66, 0.97, 0.55, 0.99, 0.44, 0.99],
-];
-
-/// `edge` is the outer edge of the icon; a negative `direction` mirrors the
-/// second claw. Inset just enough to fit the dark stroke around the path.
-fn claw_path(width: f32, height: f32, inset: f32, edge: f32, direction: f32) -> Path {
-    let (inner_width, inner_height) = (width - 2.0 * inset, height - 2.0 * inset);
-    let x = |x| edge + direction * (inset + inner_width * x);
-    let y = |y| inset + inner_height * y;
-    let mut path = PathBuilder::with_capacity(2 + PINCER.len(), 1 + 3 * PINCER.len());
-    let [.., start_x, start_y] = PINCER[PINCER.len() - 1];
-    path.move_to(x(start_x), y(start_y));
-    for [x1, y1, x2, y2, x3, y3] in PINCER {
-        path.cubic_to(x(x1), y(y1), x(x2), y(y2), x(x3), y(y3));
-    }
-    path.close();
-    path.finish().expect("the pincer has an outline")
-}
-
 fn battery_colour(percent: u8, thresholds: Thresholds) -> [u8; 3] {
     if percent <= thresholds.critical() {
         RED
@@ -90,31 +60,47 @@ fn battery_colour(percent: u8, thresholds: Thresholds) -> [u8; 3] {
     }
 }
 
-fn draw_claw(pixmap: &mut Pixmap, path: Path, percent: Option<u8>, colour: [u8; 3], ink: &Stroke) {
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let filled = percent.map_or(0, |p| ((u64::from(height) * u64::from(p.min(100)) + 50) / 100) as u32);
-    let empty = height - filled;
-    // Whole-row views give a sharp fill level without a temporary mask.
-    let split = empty as usize * width as usize * 4;
-    if percent.is_some() && empty > 0 {
-        // A dim tint, not just translucent white: on a light bar the fill
-        // level would otherwise disappear.
-        let dim = paint(colour.map(|channel| channel / 2), EMPTY_ALPHA);
-        PixmapMut::from_bytes(&mut pixmap.data_mut()[..split], width, empty)
-            .expect("the empty rows fit the pixmap")
-            .fill_path(&path, &dim, FillRule::Winding, Transform::identity(), None);
+fn draw_claw(
+    pixmap: &mut Pixmap,
+    art: &Artwork,
+    transform: Transform,
+    square: bool,
+    percent: Option<u8>,
+    colour: [u8; 3],
+) {
+    let full = percent == Some(100);
+    let edges = art.edges(full);
+    pixmap.fill_path(&edges.keyline, &paint(KEYLINE, 255), FillRule::Winding, transform, None);
+
+    if let Some(percent) = percent {
+        let (width, height) = (pixmap.width(), pixmap.height());
+        // The square design has vertical padding. Measure charge from the wrist
+        // to the tip, not from the bottom of the transparent icon canvas.
+        let empty = match percent {
+            0 => height,
+            100 => 0,
+            p => {
+                let level = art.bounds.bottom() - art.bounds.height() * (f32::from(p) / 100.0);
+                (level * transform.sy + transform.ty).round().clamp(0.0, height as f32) as u32
+            }
+        };
+        let split = empty as usize * width as usize * 4;
+        let (top, bottom) = pixmap.data_mut().split_at_mut(split);
+        // Whole-row views clip both the fill and the hinge without allocating a mask.
+        if let Some(mut rows) = PixmapMut::from_bytes(top, width, empty) {
+            rows.fill_path(&art.outline, &paint(KEYLINE, EMPTY_ALPHA), FillRule::Winding, transform, None);
+        }
+        if let Some(mut rows) = PixmapMut::from_bytes(bottom, width, height - empty) {
+            let local = Transform { ty: transform.ty - empty as f32, ..transform };
+            rows.fill_path(&art.outline, &paint(colour, 255), FillRule::Winding, local, None);
+            if let Some(path) = &art.hinge {
+                rows.fill_path(path, &paint(KEYLINE, if square { 191 } else { 199 }), FillRule::Winding, local, None);
+            }
+        }
     }
-    // Keep the rim at full brightness even when the charge is less than a pixel high.
-    let solid = paint(colour, 255);
-    pixmap.stroke_path(&path, &solid, ink, Transform::identity(), None);
-    if filled > 0 {
-        let path = path
-            .transform(Transform::from_translate(0.0, -(empty as f32)))
-            .expect("a translated pincer has an outline");
-        PixmapMut::from_bytes(&mut pixmap.data_mut()[split..], width, filled)
-            .expect("the filled rows fit the pixmap")
-            .fill_path(&path, &solid, FillRule::Winding, Transform::identity(), None);
-    }
+
+    let alpha = if full || percent.is_none() { 255 } else if square { 230 } else { 204 };
+    pixmap.fill_path(&edges.rim, &paint(colour, alpha), FillRule::Winding, transform, None);
 }
 
 enum Badge {
@@ -137,7 +123,11 @@ fn draw_badge(pixmap: &mut Pixmap, badge: Badge) {
     // full number may be wider than the canvas even at one pixel per cell.
     let cell_x = (cell as f32).min(width as f32 / columns as f32);
     let left = (width.saturating_sub(columns * cell) / 2) as f32;
-    let spare = height - 7 * cell;
+    // Below tray size a three-digit badge may span both wrists. Keep the tips
+    // visible by dropping vertical padding before dropping any digit pixels.
+    let pad = u32::from(height >= 7 * cell + 3);
+    let badge_rows = 5 + 2 * pad;
+    let spare = height - badge_rows * cell;
     let top = match badge {
         Badge::Layer(_) => spare / 2,
         // Place wider profile numbers below the open jaws.
@@ -154,13 +144,13 @@ fn draw_badge(pixmap: &mut Pixmap, badge: Badge) {
     };
 
     let identity = Transform::identity();
-    pixmap.fill_rect(rect(0, 0, columns, 7), &paint(KEYLINE, 255), identity, None);
+    pixmap.fill_rect(rect(0, 0, columns, badge_rows), &paint(KEYLINE, 255), identity, None);
     let white = paint(WHITE, 255);
     for (digit, &number) in (0..).zip(digits) {
         for (row, bits) in (0..).zip(DIGITS[usize::from(number)]) {
             for column in 0..3 {
                 if bits & (0b100 >> column) != 0 {
-                    pixmap.fill_rect(rect(1 + digit * 4 + column, 1 + row, 1, 1), &white, identity, None);
+                    pixmap.fill_rect(rect(1 + digit * 4 + column, pad + row, 1, 1), &white, identity, None);
                 }
             }
         }
@@ -168,7 +158,8 @@ fn draw_badge(pixmap: &mut Pixmap, badge: Badge) {
 }
 
 /// Draws `icon` as `width` x `height` pixels of straight (not premultiplied)
-/// RGBA, with the two claws side by side.
+/// RGBA. A square canvas uses the Windows artwork; a wide canvas uses the
+/// macOS artwork. Both scale uniformly and keep the two claws side by side.
 ///
 /// # Panics
 ///
@@ -186,20 +177,27 @@ pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
             (charges, WHITE, layer.filter(|&number| number != 0).map(Badge::Layer))
         }
     };
-    // The central gap leaves the claws separate on their own. The number, if
-    // present, can overlap the inner edges without shrinking the claws.
-    let gap = (width / 8).max(1);
-    let gap = gap + (width - gap) % 2;
-    let claw_width = ((width - gap) / 2) as f32;
-    let ink = Stroke { width: (height as f32 / 20.0).max(0.7), line_join: LineJoin::Round, ..Stroke::default() };
-    let keyline = Stroke { width: 1.75 * ink.width, line_join: LineJoin::Round, ..Stroke::default() };
-    let dark = paint(KEYLINE, 255);
-    let identity = Transform::identity();
-    for ((edge, direction), charge) in [(0.0, 1.0), (width as f32, -1.0)].into_iter().zip(charges) {
-        let path = claw_path(claw_width, height as f32, keyline.width / 2.0, edge, direction);
+    let (art, frame_width, frame_height, slot_edge) = if width == height {
+        let (art, edge) = artwork::windows(width);
+        (art, 16.0, 16.0, Some(edge))
+    } else {
+        (artwork::macos(), 58.0, 36.0, None)
+    };
+    let scale = (width as f32 / frame_width).min(height as f32 / frame_height);
+    let x = (width as f32 - frame_width * scale) / 2.0;
+    let y = (height as f32 - frame_height * scale) / 2.0;
+    for ((sx, tx), charge) in [(scale, x), (-scale, width as f32 - x)].into_iter().zip(charges) {
+        let transform = Transform::from_row(sx, 0.0, 0.0, scale, tx, y);
         let colour = charge.map_or(outline, |(_, colour)| colour);
-        pixmap.stroke_path(&path, &dark, &keyline, identity, None);
-        draw_claw(&mut pixmap, path, charge.map(|(percent, _)| percent), colour, &ink);
+        draw_claw(&mut pixmap, art, transform, slot_edge.is_some(), charge.map(|(p, _)| p.min(100)), colour);
+    }
+    if let Some(edge) = slot_edge {
+        // The square masters reserve a clear slot between the facing tips.
+        // Clip the fringe of their dark stroke before overlaying a number.
+        let edge = edge * scale;
+        let gap = Rect::from_ltrb(edge, 0.0, width as f32 - edge, height as f32).expect("separate pincer slots");
+        let clear = Paint { blend_mode: BlendMode::Clear, ..Paint::default() };
+        pixmap.fill_rect(gap, &clear, Transform::identity(), None);
     }
     if let Some(badge) = badge {
         draw_badge(&mut pixmap, badge);
@@ -279,6 +277,7 @@ mod tests {
     #[test]
     fn the_charge_fills_each_side_from_the_bottom() {
         for (width, height) in SIZES {
+            let unfilled = render(&battery(None, None), width, height);
             let low_left = render(&battery(Some(25), Some(75)), width, height);
             let high_both = render(&battery(Some(75), Some(75)), width, height);
             let low_right = render(&battery(Some(75), Some(25)), width, height);
@@ -287,27 +286,62 @@ mod tests {
                 assert_eq!(p, pixel(unchanged, width, x, y), "the other reading changed this claw");
             }
 
-            let top = height / 8;
-            let palm = height * 2 / 3;
-            let wrist = height * 4 / 5;
             for (right, low) in [(false, &low_left), (true, &low_right)] {
-                let at = |column| if right { width - 1 - column } else { column };
-                let (top_x, palm_x, wrist_x) = (at(width / 4), at(width / 5), at(width / 8));
                 for background in [38, 236] {
-                    let on_bar = |image: &[u8], x, y| {
-                        let p = pixel(image, width, x, y);
-                        blend(p[0], p[3], background)
-                    };
-                    // A fill in the wrong direction would leave the wrist
-                    // dimmer than the region close to the mouth.
-                    assert!(on_bar(low, wrist_x, wrist) > 230, "empty wrist at {width}x{height}");
-                    assert!(
-                        on_bar(&high_both, palm_x, palm) - on_bar(low, palm_x, palm) > 40,
-                        "unreadable level at {width}x{height}"
-                    );
-                    assert!((on_bar(&high_both, top_x, top) - on_bar(low, top_x, top)).abs() < 10);
+                    let on_bar = |p: &[u8]| blend(p[0], p[3], background);
+                    let mut has_charged_wrist = false;
+                    let mut has_changing_palm = false;
+                    for (x, y, hi) in pixels(&high_both, width).filter(|(x, _, _)| (*x >= width / 2) == right) {
+                        let lo = pixel(low, width, x, y);
+                        let delta = on_bar(hi) - on_bar(lo);
+                        if y < height / 4 {
+                            assert!(delta.abs() < 10, "fill moved into a fingertip at {width}x{height}");
+                        }
+                        if y >= height / 3 && y < height * 3 / 4 && delta > 40 {
+                            has_changing_palm = true;
+                        }
+                        // A narrow wrist can include antialiased rim AND fill
+                        // in the same pixel. Make sure the fill itself is visible.
+                        let dry = pixel(&unfilled, width, x, y);
+                        if y >= height * 2 / 3 && on_bar(lo) > 230
+                            && blend(lo[0], lo[3], 38) > blend(dry[0], dry[3], 38) + 80
+                        {
+                            has_charged_wrist = true;
+                        }
+                    }
+                    assert!(has_changing_palm && has_charged_wrist, "unreadable bottom-up fill at {width}x{height}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn square_claws_keep_their_proportions_and_show_low_charge_above_the_padding() {
+        for n in [16, 20, 21, 22, 23, 24, 32] {
+            let full = render(&battery(Some(100), Some(100)), n, n);
+            let mut bounds = (n, n, 0, 0);
+            for (x, y, _) in pixels(&full, n).filter(|(x, _, p)| *x < n / 2 && blend(p[0], p[3], 38) > 150) {
+                bounds = (bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
+            }
+            assert!(bounds.1 >= n / 10 && bounds.3 < n - n / 10, "lost vertical padding at {n}px");
+            let (w, h) = (bounds.2 + 1 - bounds.0, bounds.3 + 1 - bounds.1);
+            assert!(w * 2 > h && h * 5 > n * 3, "squeezed or undersized silhouette at {n}px");
+
+            // At intermediate Windows scales the small master's central slot
+            // must still be clear, even with its wider hollow-state keyline.
+            if n < 24 {
+                let hollow = render(&Icon::Offline, n, n);
+                let slot = (7 * n).div_ceil(16);
+                assert!(pixels(&hollow, n).all(|(x, _, p)| x < slot || x >= n - slot || p[3] == 0),
+                    "claw fringe in the central slot at {n}px");
+            }
+
+            let zero = render(&battery(Some(0), None), n, n);
+            let low = render(&battery(Some(10), None), n, n);
+            assert!(pixels(&low, n).any(|(x, y, p)| {
+                let old = pixel(&zero, n, x, y);
+                x < n / 2 && y > n / 2 && blend(p[0], p[3], 38) > blend(old[0], old[3], 38) + 30
+            }), "10% charge disappeared into square canvas padding at {n}px");
         }
     }
 
@@ -442,10 +476,15 @@ mod tests {
 
     #[test]
     fn minimum_size_still_shows_both_halves() {
+        let bare = render(&battery(None, None), 8, 8);
         for icon in [Icon::Offline, battery(Some(100), None), Icon::OtherProfile(255)] {
             let image = render(&icon, 8, 8);
             for right in [false, true] {
-                assert!(pixels(&image, 8).any(|(x, y, p)| (x >= 4) == right && y == 0 && p[3] > 0), "{icon:?}");
+                // The widest profile badge leaves a visible part of the real
+                // claw above it; a white digit alone isn't a visible claw.
+                assert!(pixels(&image, 8).any(|(x, y, p)| {
+                    (x >= 4) == right && y < 3 && p[3] > 32 && pixel(&bare, 8, x, y)[3] > 32
+                }), "{icon:?}");
             }
         }
     }

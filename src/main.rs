@@ -44,6 +44,9 @@ const SIDES: &str = "sides:";
 enum UserEvent {
     Ble(ble::Event),
     Menu(MenuEvent),
+    /// The taskbar was created anew or moved, or the scale of a display changed.
+    #[cfg(windows)]
+    TaskbarChanged,
 }
 
 fn unix_now() -> u64 {
@@ -58,11 +61,8 @@ const ICON_SCALE: f64 = 2.0;
 fn icon_size() -> (u32, u32) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
-        // SAFETY: GetSystemMetrics has no preconditions.
-        let small_icon = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        let size = u32::try_from(small_icon).unwrap_or(0).max(16);
         // The tray gives a square and nothing more: the claws take all of it.
+        let size = taskbar::small_icon();
         (size, size)
     }
     #[cfg(not(windows))]
@@ -74,10 +74,166 @@ fn icon_size() -> (u32, u32) {
     }
 }
 
-fn tray_image(icon: &icon::Icon) -> Icon {
-    let (width, height) = icon_size();
+fn tray_image(icon: &icon::Icon, (width, height): (u32, u32)) -> Icon {
     Icon::from_rgba_with_scale(icon::render(icon, width, height), width, height, ICON_SCALE)
         .expect("the pixel buffer matches the image size")
+}
+
+/// The notification area: how large it draws an icon, and word of when that
+/// may have changed. Nothing else gives that word: neither the tray icon nor
+/// the event loop passes on what the shell and the system announce.
+#[cfg(windows)]
+mod taskbar {
+    use std::cell::Cell;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, FindWindowW, MSGFLT_ALLOW, RegisterClassW,
+        RegisterWindowMessageW, SM_CXSMICON, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows_sys::w;
+    use winit::event_loop::EventLoopProxy;
+
+    use super::UserEvent;
+
+    /// The number of the shell's "TaskbarCreated" message, and whom to tell.
+    static WATCH: OnceLock<(u32, EventLoopProxy<UserEvent>)> = OnceLock::new();
+    thread_local! {
+        static WATCHER: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    /// Our per-monitor-aware window follows the notification area so it hears
+    /// scale changes even on a secondary display. Fall back to Explorer's own
+    /// window when the watcher is unavailable.
+    fn dpi_window() -> HWND {
+        // SAFETY: the class name is NUL-terminated. The watcher lives on this
+        // thread; none of these calls transfers ownership of either window.
+        unsafe {
+            let shell = FindWindowW(w!("Shell_TrayWnd"), ptr::null());
+            let watcher = WATCHER.get();
+            if shell.is_null() || watcher.is_null() {
+                return shell;
+            }
+            let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONEAREST);
+            if MonitorFromWindow(watcher, MONITOR_DEFAULTTONULL) != monitor {
+                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return shell;
+                }
+                // Use the monitor centre, not the edge of an auto-hidden
+                // taskbar. The move can synchronously queue another refresh.
+                let area = info.rcMonitor;
+                let (x, y) = (area.left.midpoint(area.right), area.top.midpoint(area.bottom));
+                if SetWindowPos(watcher, ptr::null_mut(), x, y, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER) == 0 {
+                    return shell;
+                }
+            }
+            watcher
+        }
+    }
+
+    /// Physical tray pixels (16, 20, 24 or 32 at 100, 125, 150 or 200% scale).
+    pub fn small_icon() -> u32 {
+        let window = dpi_window();
+        // SAFETY: GetDpiForWindow returns zero for a missing window; the
+        // system DPI is the fallback while Explorer is starting.
+        let size = unsafe {
+            let dpi = GetDpiForWindow(window);
+            let dpi = if dpi == 0 { GetDpiForSystem() } else { dpi };
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+        };
+        u32::try_from(size).unwrap_or(0).max(16)
+    }
+
+    unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // The taskbar broadcasts "TaskbarCreated" when it starts, and also
+        // when the scale of the primary display changes. WM_DPICHANGED is
+        // about the display the watcher is on, which is the taskbar's. The
+        // other two tell of a taskbar that may now be on another display, or
+        // has another height: its height follows the scale.
+        let relevant = match message {
+            WM_DPICHANGED | WM_DISPLAYCHANGE => true,
+            WM_SETTINGCHANGE => wparam == SPI_SETWORKAREA as WPARAM,
+            _ => WATCH.get().is_some_and(|(taskbar_created, _)| message == *taskbar_created),
+        };
+        if relevant && let Some((_, proxy)) = WATCH.get() {
+            // Only queued: the refresh then runs outside this call, and after
+            // the tray icon, which handles "TaskbarCreated" by adding again
+            // the icon it has. Once the event loop is gone, nobody listens.
+            let _ = proxy.send_event(UserEvent::TaskbarChanged);
+        }
+        // SAFETY: these are the arguments of the message being handled.
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// Creates a hidden top-level window: the shell and the system announce
+    /// such changes to those only. To be called on the thread of the event
+    /// loop, which is the one that then receives the messages.
+    pub fn watch(proxy: EventLoopProxy<UserEvent>) {
+        // SAFETY: the strings are NUL-terminated constants, the class is
+        // registered before it is used, and `window_proc` stays valid for as
+        // long as the process runs.
+        unsafe {
+            let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if taskbar_created == 0 {
+                eprintln!("blueclaw: cannot register taskbar notifications: {}", std::io::Error::last_os_error());
+                return;
+            }
+            if WATCH.set((taskbar_created, proxy)).is_err() {
+                return;
+            }
+            let instance = GetModuleHandleW(ptr::null());
+            let class_name = w!("blueclaw_taskbar_watch");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                eprintln!("blueclaw: cannot register the taskbar watcher: {}", std::io::Error::last_os_error());
+                return;
+            }
+            // Never shown, and one pixel: a popup has no least size, so it is
+            // on one display only. A tool window stays out of the taskbar for
+            // good. It starts on the primary display, whose corner this is;
+            // the first look at the size of the icon moves it if need be.
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class_name,
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            );
+            if window.is_null() {
+                eprintln!("blueclaw: cannot watch the taskbar: {}", std::io::Error::last_os_error());
+                return;
+            }
+            // The taskbar runs unelevated. Let this one message of it through
+            // to this window even when this process is elevated; without
+            // that, such a process just does not hear of a new taskbar.
+            if ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, ptr::null_mut()) == 0 {
+                let error = std::io::Error::last_os_error();
+                eprintln!("blueclaw: cannot let the taskbar's message through: {error}");
+            }
+            WATCHER.set(window);
+        }
+    }
 }
 
 /// Registers this executable to start when the user logs in, for this user
@@ -250,7 +406,8 @@ struct App {
     tray: Option<TrayIcon>,
     // What the tray currently shows. Each is set only once the tray took it,
     // so a refused update is tried again at the next refresh.
-    icon: Option<icon::Icon>,
+    /// The icon, and the pixel size it was drawn at.
+    icon: Option<(icon::Icon, (u32, u32))>,
     tooltip: Option<String>,
     menu: Option<model::Menu>,
     login: Option<AutoLaunch>,
@@ -268,9 +425,12 @@ impl App {
         };
         let view = self.model.view(unix_now());
 
-        if self.icon != Some(view.icon) {
-            match tray.set_icon(Some(tray_image(&view.icon))) {
-                Ok(()) => self.icon = Some(view.icon),
+        // The size is part of what is shown: the scale of the taskbar's
+        // display can change while the battery does not.
+        let icon = (view.icon, icon_size());
+        if self.icon != Some(icon) {
+            match tray.set_icon(Some(tray_image(&icon.0, icon.1))) {
+                Ok(()) => self.icon = Some(icon),
                 Err(error) => eprintln!("blueclaw: cannot update the icon: {error}"),
             }
         }
@@ -323,13 +483,20 @@ impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         match cause {
             // The tray icon can only be created once the event loop runs.
-            StartCause::Init => match TrayIconBuilder::new().with_icon(tray_image(&icon::Icon::Offline)).build() {
-                Ok(tray) => self.tray = Some(tray),
-                Err(error) => {
-                    eprintln!("blueclaw: cannot create the tray icon: {error}");
-                    return event_loop.exit();
+            StartCause::Init => {
+                let icon = (icon::Icon::Offline, icon_size());
+                match TrayIconBuilder::new().with_icon(tray_image(&icon.0, icon.1)).build() {
+                    Ok(tray) => {
+                        self.tray = Some(tray);
+                        // The refresh below need not draw it again.
+                        self.icon = Some(icon);
+                    }
+                    Err(error) => {
+                        eprintln!("blueclaw: cannot create the tray icon: {error}");
+                        return event_loop.exit();
+                    }
                 }
-            },
+            }
             StartCause::ResumeTimeReached { .. } => {}
             _ => return,
         }
@@ -349,6 +516,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.clicked(event_loop, &event.id.0);
                 self.refresh(true);
             }
+            #[cfg(windows)]
+            UserEvent::TaskbarChanged => self.refresh(false),
         }
     }
 
@@ -376,6 +545,10 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
     // Clicks and pointer moves over the icon are not used. Without a handler
     // they pile up in a queue nobody reads.
     TrayIconEvent::set_event_handler(Some(|_| {}));
+    // After the event loop is built: that is what makes the process aware of
+    // the scale of each display.
+    #[cfg(windows)]
+    taskbar::watch(event_loop.create_proxy());
     let proxy = event_loop.create_proxy();
     std::thread::spawn(move || {
         ble::run(move |event| {
