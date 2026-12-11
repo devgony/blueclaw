@@ -189,9 +189,10 @@ fn draw_layer(pixmap: &mut Pixmap, layer: u8) {
 ///
 /// # Panics
 ///
-/// Panics if either side is under 8 pixels: that leaves no room for two claws.
+/// Panics unless the image is at least 8 pixels high and at least as wide as
+/// it is high: anything smaller or narrower leaves no room for two claws.
 pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
-    assert!(width >= 8 && height >= 8, "a {width}x{height} icon has no room for two claws");
+    assert!(height >= 8 && width >= height, "a {width}x{height} icon has no room for two claws");
     let mut pixmap = Pixmap::new(width, height).expect("the icon has an area");
     // A gap of about an eighth of the width, widened by a pixel where that
     // makes both claws a whole number of pixels wide.
