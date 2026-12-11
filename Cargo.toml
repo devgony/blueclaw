@@ -1,8 +1,13 @@
 [package]
 name = "blueclaw"
-version = "0.1.0"
+# The latest release; 0.0.0 until the first one. Only the "Prepare release"
+# workflow changes it.
+version = "0.0.0"
 edition = "2024"
-description = "Crab claws in the tray that show the battery of each half of a ZMK split keyboard"
+description = "Status dashboard for ZMK keyboards, especially split keyboards"
+license = "MIT"
+repository = "https://github.com/devgony/blueclaw"
+readme = "README.md"
 
 [dependencies]
 auto-launch = "0.6.1"
