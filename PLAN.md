@@ -46,7 +46,7 @@ Excluded:
 | BLE                      | [`bluest`](https://docs.rs/bluest/latest/bluest/struct.Adapter.html) | Gets devices already connected to the OS without scanning                                                       |
 | Async runtime            | `tokio` (BLE thread only)                                            | `bluest` has an async API                                                                                       |
 | Icon rendering           | `tiny-skia`                                                          | Generates the bitmap at runtime from the charge                                                                 |
-| Bundling                 | [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) | `cargo build` produces only an executable. This builds the macOS `.app`/`.dmg` and the Windows installer (NSIS) |
+| Bundling                 | [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) | `cargo build` produces only an executable. This builds the macOS `.app` and the Windows installer (NSIS)        |
 | Launch at login          | `auto-launch`                                                        | Shared by macOS and Windows                                                                                     |
 | Config file              | `serde` + `toml`                                                     | Stores per-keyboard settings in a file a person can edit                                                        |
 | Config and history paths | `dirs`                                                               | Per-OS app data folder                                                                                          |
@@ -90,11 +90,14 @@ src/battery.rs  correction, days-left estimate, charging detection (pure functio
 src/history.rs  charge history file
 src/config.rs   per-keyboard config
 src/module.rs   decodes the firmware module values
-examples/icons.rs   generates a sample of each icon state and the app icon
-assets/         app icon
-packaging/      extra macOS Info.plist entries
+examples/icons.rs   generates a sample of each icon state, the app icon and the README icons
+assets/         app icon, README icons, approved tray designs
+packaging/      macOS Info.plist entries, release archive and release scripts, Homebrew cask template
+release-notes/  notes of each release, and the template they start from
+flake.nix       Nix package of the macOS app
+.github/workflows/  CI, and the release (see RELEASING.md)
 zephyr/module.yml   ZMK module declaration, points to firmware/
-firmware/       optional module: Kconfig, CMakeLists.txt, GATT service
+firmware/       optional module: Kconfig, CMakeLists.txt, GATT service, example config
 justfile        app and firmware build commands (run `just` to list them)
 ```
 
@@ -135,7 +138,7 @@ Only users who want to see the layer and the profile add it. On keyboards withou
 
 ## Building it yourself
 
-- **Tray app:** With Rust and `just` installed, `just build` produces the executable in `target/release`. On Windows, run it from Git Bash. After `cargo install cargo-packager --locked`, `just bundle` builds the macOS `.app` or the Windows installer. Building and running the app does not need Docker.
+- **Tray app:** With Rust and `just` installed, `just build` produces the executable in `target/release`. On Windows, run it from Git Bash. After `cargo install cargo-packager --locked`, `just bundle` builds the macOS `.app` or the Windows installer, and `just dist` builds the archive a release ships (on macOS, a universal `.app` in a zip). Building and running the app does not need Docker.
 - **Ferris Sweep left half:** Put the canonical `zmk-urchin` config repository next to BlueClaw. On macOS or Linux with Docker running (on Windows, WSL with the Linux Docker CLI), run the following.
 
   ```sh
@@ -196,14 +199,15 @@ Only users who want to see the layer and the profile add it. On keyboards withou
    - Done when: changing the layer changes the number in the icon, and changing the profile with `&bt BT_SEL` changes the menu and the icon. With firmware that lacks the module, only the charge is shown.
    - If the service does not appear after flashing, pair again as in step 1 and then check.
 7. **Packaging**
-   - macOS `.app` (`NSBluetoothAlwaysUsageDescription`, `LSUIElement`), Windows executable (no console window), launch at login, GitHub Actions release.
+   - macOS `.app` (`NSBluetoothAlwaysUsageDescription`, `LSUIElement`), Windows executable (no console window), launch at login.
+   - Releases are cut from GitHub Actions: a workflow opens a pull request with the raised version and a release notes template, and merging it publishes the GitHub release, the Homebrew cask, the winget manifest and the Nix flake at the tag. RELEASING.md describes the process.
    - Done when: a fresh install of the release artifact works from the permission prompt through to the tray display.
 
 ## Risks
 
 - **Whether `bluest` enumerates two services with the same UUID on both OSes:** This is checked in step 2. If it does not, use `objc2-core-bluetooth` and the `windows` crate directly.
 - **Vectors may smear at 16px:** If the `tiny-skia` result is blurry, switch to compositing hand-drawn masks for each size.
-- **macOS signing:** Without signing, Gatekeeper blocks the first launch. The README describes how to get past it.
+- **macOS signing:** The app is not notarized, so Gatekeeper blocks a copy downloaded in a browser. The Homebrew cask clears the quarantine flag, and the README describes how to do it by hand.
 - **Hidden Windows tray icon:** A new icon goes into the overflow area by default. The user has to pin it manually.
 - **Firmware setup barrier:** The peripheral charge needs the two `.conf` lines. Even before setup, the central half's claw is filled, and the menu explains how to set it up.
 - **Module maintenance:** When ZMK's internal API changes, the module build breaks. The endpoint function names changed as recently as February 2026 ([zmk-layer-hud docs](https://github.com/rafaelromao/zmk-layer-hud/blob/main/docs/zmk-setup.md)). Track ZMK `main` and build the module in CI.
