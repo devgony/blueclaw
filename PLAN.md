@@ -95,6 +95,7 @@ assets/         앱 아이콘
 packaging/      macOS Info.plist 추가 항목
 zephyr/module.yml   ZMK 모듈 선언, firmware/를 가리킨다
 firmware/       선택 모듈: Kconfig, CMakeLists.txt, GATT 서비스
+justfile        앱과 펌웨어 빌드 명령 (`just`으로 목록 확인)
 ```
 
 - ble 스레드는 상태가 바뀔 때만 main 스레드로 이벤트를 보낸다.
