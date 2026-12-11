@@ -128,16 +128,11 @@ fn draw_claw(
         }
     }
 
-    let alpha = if full || percent.is_none() {
-        255
-    } else if square {
-        230
-    } else {
-        204
-    };
+    // The same line on every claw, so that the border does not change with
+    // what the claw shows.
     pixmap.fill_path(
         &edges.rim,
-        &paint(colour, alpha),
+        &paint(colour, 255),
         FillRule::Winding,
         transform,
         None,
@@ -375,6 +370,27 @@ mod tests {
                     assert!(
                         side().any(|(_, _, p)| blend(p[0], p[3], 38) > 98),
                         "missing light ink: {icon:?} at {width}x{height}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_border_does_not_change_with_the_charge() {
+        for (width, height) in SIZES {
+            let outlined = render(&battery(None, None), width, height);
+            let charged = render(&battery(Some(50), Some(50)), width, height);
+            // Above the charge only a faint tint inside the claw tells the two
+            // apart: a level or two on a dark bar.
+            for (x, y, shown) in pixels(&charged, width).filter(|&(_, y, _)| y < height / 3) {
+                let bare = pixel(&outlined, width, x, y);
+                for channel in 0..3 {
+                    let shown = blend(shown[channel], shown[3], 38);
+                    let bare = blend(bare[channel], bare[3], 38);
+                    assert!(
+                        (shown - bare).abs() <= 3,
+                        "{shown} with a charge, {bare} without at ({x},{y}) in {width}x{height}"
                     );
                 }
             }
