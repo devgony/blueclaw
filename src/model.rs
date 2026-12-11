@@ -102,6 +102,28 @@ pub struct Menu {
     pub setup_hint: bool,
 }
 
+impl Menu {
+    /// Whether this menu has the rows of `shown` and differs from it at most
+    /// in what its status lines say.
+    pub fn same_rows(&self, shown: &Self) -> bool {
+        // Every field, so that a new one cannot be left out.
+        let Self {
+            lines,
+            keyboards,
+            keyboard,
+            show_layer,
+            thresholds,
+            setup_hint,
+        } = self;
+        lines.len() == shown.lines.len()
+            && *keyboards == shown.keyboards
+            && *keyboard == shown.keyboard
+            && *show_layer == shown.show_layer
+            && *thresholds == shown.thresholds
+            && *setup_hint == shown.setup_hint
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub icon: Icon,
@@ -685,6 +707,28 @@ mod tests {
             },
             0,
         );
+    }
+
+    #[test]
+    fn a_layer_key_changes_what_a_status_line_says_and_no_row() {
+        let mut model = model("rows");
+        connect(&mut model, "kbd");
+        read(&mut model, "kbd", Source::Central, 100);
+        module_state(&mut model, [1, 2, 0, 0], Some(0));
+        let base = model.view(0).menu;
+
+        module_state(&mut model, [1, 2, 0, 1], Some(0));
+        let raised = model.view(0).menu;
+        assert_ne!(raised, base);
+        assert!(raised.same_rows(&base));
+
+        // Typing elsewhere takes the layer line away.
+        module_state(&mut model, [1, 2, 1, 1], Some(0));
+        assert!(!model.view(0).menu.same_rows(&raised));
+        // A setting changes the mark on its row.
+        module_state(&mut model, [1, 2, 0, 1], Some(0));
+        model.run(Command::ToggleShowLayer).unwrap();
+        assert!(!model.view(0).menu.same_rows(&raised));
     }
 
     #[test]

@@ -379,11 +379,17 @@ fn threshold_menu(color: BatteryThreshold, thresholds: Thresholds) -> Submenu {
     menu
 }
 
-/// `start_at_login` is `None` when the login item cannot be managed.
-fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
+/// The menu, and its status rows from the top down. `start_at_login` is
+/// `None` when the login item cannot be managed.
+fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> (Menu, Vec<MenuItem>) {
     let menu = Menu::new();
-    for line in &model.lines {
-        add(&menu, &MenuItem::new(line, false, None));
+    let status: Vec<MenuItem> = model
+        .lines
+        .iter()
+        .map(|line| MenuItem::new(line, false, None))
+        .collect();
+    for row in &status {
+        add(&menu, row);
     }
     add(&menu, &PredefinedMenuItem::separator());
 
@@ -462,7 +468,7 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
     }
     add(&menu, &PredefinedMenuItem::separator());
     add(&menu, &MenuItem::with_id(QUIT, "Quit blueclaw", true, None));
-    menu
+    (menu, status)
 }
 
 /// The command behind a menu id that names a keyboard.
@@ -513,15 +519,19 @@ struct App {
     icon: Option<(icon::Icon, (u32, u32))>,
     tooltip: Option<String>,
     menu: Option<model::Menu>,
+    /// The status rows of that menu. What they say changes with every layer
+    /// key; the rest of the menu rarely does.
+    status: Vec<MenuItem>,
     login: Option<AutoLaunch>,
     /// The "Start at login" mark in the menu; `None` when there is no such item.
     start_at_login: Option<bool>,
 }
 
 impl App {
-    /// Brings the tray up to date. The menu is rebuilt when its content
-    /// changed, and after every click: a clicked check item has already
-    /// flipped its own mark.
+    /// Brings the tray up to date. The menu is rebuilt when its rows changed,
+    /// and after every click: a clicked check item has already flipped its
+    /// own mark. Status lines that only say something else are changed in
+    /// place, which an open menu follows.
     fn refresh(&mut self, rebuild_menu: bool) {
         let Some(tray) = &self.tray else {
             return;
@@ -548,12 +558,23 @@ impl App {
             .login
             .as_ref()
             .and_then(|login| login.is_enabled().ok());
-        if rebuild_menu
-            || self.menu.as_ref() != Some(&view.menu)
-            || self.start_at_login != start_at_login
+        if let Some(shown) = &mut self.menu
+            && !rebuild_menu
+            && self.start_at_login == start_at_login
+            && view.menu.same_rows(shown)
         {
-            tray.set_menu(Some(Box::new(build_menu(&view.menu, start_at_login))));
+            let rows = self.status.iter().zip(&mut shown.lines);
+            for ((row, said), line) in rows.zip(view.menu.lines) {
+                if *said != line {
+                    row.set_text(&line);
+                    *said = line;
+                }
+            }
+        } else {
+            let (menu, status) = build_menu(&view.menu, start_at_login);
+            tray.set_menu(Some(Box::new(menu)));
             self.menu = Some(view.menu);
+            self.status = status;
             self.start_at_login = start_at_login;
         }
     }
@@ -688,6 +709,7 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
         icon: None,
         tooltip: None,
         menu: None,
+        status: Vec::new(),
         login: login_item(),
         start_at_login: None,
     };
