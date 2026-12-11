@@ -14,7 +14,7 @@ use crate::battery::{CUTOFF_RANGE_MV, DEFAULT_CUTOFF_MV, Source};
 pub struct Config {
     /// Id of the keyboard to show when several are connected.
     pub pinned: Option<String>,
-    /// Draw the active layer on the crab (needs the firmware module).
+    /// Draw the active layer on the icon (needs the firmware module).
     pub show_layer: bool,
     /// Settings per keyboard id.
     pub keyboards: BTreeMap<String, Keyboard>,

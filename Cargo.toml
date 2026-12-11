@@ -2,7 +2,7 @@
 name = "blueclaw"
 version = "0.1.0"
 edition = "2024"
-description = "A tray crab whose claws show the battery of each half of a ZMK split keyboard"
+description = "Crab claws in the tray that show the battery of each half of a ZMK split keyboard"
 
 [dependencies]
 auto-launch = "0.6.1"

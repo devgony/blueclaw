@@ -48,28 +48,34 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-/// Pixel sizes of the crab and of the image it is centred in.
-fn icon_sizes() -> (u32, u32) {
+/// Pixels per point of the icon. Only macOS sizes it in points; two pixels to
+/// the point keep it sharp on a Retina display.
+const ICON_SCALE: f64 = 2.0;
+
+/// Pixel size (width, height) of the tray icon.
+fn icon_size() -> (u32, u32) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
         // SAFETY: GetSystemMetrics has no preconditions.
         let small_icon = unsafe { GetSystemMetrics(SM_CXSMICON) };
         let size = u32::try_from(small_icon).unwrap_or(0).max(16);
+        // The tray gives a square and nothing more: the claws take all of it.
         (size, size)
     }
     #[cfg(not(windows))]
     {
-        // The menu bar scales the image to its full 22 pt height (44 px on a
-        // Retina display); the crab keeps the 18 pt of a regular menu bar icon.
-        (36, 44)
+        // 29 x 18 pt: the height of a regular menu bar icon, and the width
+        // that keeps two claws of that height claw-shaped. The menu bar lets
+        // an item be as wide as its image.
+        (58, 36)
     }
 }
 
 fn tray_image(icon: &icon::Icon) -> Icon {
-    let (crab, canvas) = icon_sizes();
-    let pixels = icon::centered(&icon::render(icon, crab), crab, canvas);
-    Icon::from_rgba(pixels, canvas, canvas).expect("the pixel buffer matches the image size")
+    let (width, height) = icon_size();
+    Icon::from_rgba_with_scale(icon::render(icon, width, height), width, height, ICON_SCALE)
+        .expect("the pixel buffer matches the image size")
 }
 
 /// Registers this executable to start when the user logs in, for this user
@@ -139,7 +145,7 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
         let id = format!("{CORRECTION}{}", keyboard.id);
         add(&menu, &CheckMenuItem::with_id(id, "Correct for the LiPo curve", true, keyboard.correction, None));
     }
-    add(&menu, &CheckMenuItem::with_id(SHOW_LAYER, "Show the layer on the crab", true, model.show_layer, None));
+    add(&menu, &CheckMenuItem::with_id(SHOW_LAYER, "Show the layer on the icon", true, model.show_layer, None));
     if model.setup_hint {
         add(&menu, &MenuItem::with_id(GUIDE, "Other half missing? Firmware setup…", true, None));
     }

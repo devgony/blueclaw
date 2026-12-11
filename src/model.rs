@@ -9,7 +9,7 @@ use crate::battery::{self, Sample, Source};
 use crate::ble::Event;
 use crate::config::{self, Config};
 use crate::history::History;
-use crate::icon::{Body, Claw, Icon};
+use crate::icon::{Claw, Icon};
 use crate::module::{self, Focus};
 
 const DAY: u64 = 24 * 60 * 60;
@@ -282,13 +282,11 @@ impl Model {
             },
         };
         let focus = keyboard.state.map(|state| (state, module::focus(state, keyboard.host_profile)));
+        // Where the keyboard types is told in the menu; the icon is all battery.
         let icon = Icon {
             left: claw(left),
             right: claw(right),
-            body: match focus {
-                Some((_, Focus::Elsewhere)) => Body::Away,
-                _ => Body::Normal,
-            },
+            connected: true,
             layer: match focus {
                 Some((state, Focus::Here)) if self.config.show_layer && state.layer > 0 => Some(state.layer),
                 _ => None,
@@ -379,7 +377,7 @@ mod tests {
     const P1: Source = Source::Peripheral(1);
 
     #[test]
-    fn nothing_connected_is_an_offline_crab() {
+    fn nothing_connected_is_the_offline_icon() {
         let mut model = model("offline");
         assert_eq!(model.view(0).icon, Icon::OFFLINE);
         assert_eq!(model.view(0).menu.lines, ["No keyboard connected"]);
@@ -531,30 +529,30 @@ mod tests {
         // Typing to this host on layer 2.
         module_state(&mut model, [1, 2, 0, 2], Some(0));
         let view = model.view(0);
-        assert_eq!((view.icon.body, view.icon.layer), (Body::Normal, Some(2)));
+        assert_eq!(view.icon.layer, Some(2));
         assert_eq!(view.menu.lines[3], "Profile 0 — typing on this device");
         assert_eq!(view.tooltip, "KBD — L 100% · R – · layer 2");
 
-        // The base layer is not written on the shell.
+        // The base layer gets no badge.
         module_state(&mut model, [1, 2, 0, 0], Some(0));
         assert_eq!(model.view(0).icon.layer, None);
 
         // Typing to the host on profile 1: this host only watches.
         module_state(&mut model, [1, 2, 1, 2], Some(0));
         let view = model.view(0);
-        assert_eq!((view.icon.body, view.icon.layer), (Body::Away, None));
+        assert_eq!(view.icon.layer, None);
         assert_eq!(view.menu.lines[3], "Profile 1 — typing on another device");
 
         // Plugged in: keys go over USB even though this host's profile is selected.
         module_state(&mut model, [1, 1, 0, 2], Some(0));
         let view = model.view(0);
-        assert_eq!((view.icon.body, view.icon.layer), (Body::Normal, None));
+        assert_eq!(view.icon.layer, None);
         assert_eq!(view.menu.lines[3], "Typing over USB (profile 0 selected)");
 
         // A format from newer firmware: battery only.
         module_state(&mut model, [9, 2, 0, 2], Some(0));
         let view = model.view(0);
-        assert_eq!((view.icon.body, view.icon.layer), (Body::Normal, None));
+        assert_eq!(view.icon.layer, None);
         assert_eq!(view.menu.lines.len(), 3);
     }
 

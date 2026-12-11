@@ -1,4 +1,4 @@
-//! Draws the crab outside the tray.
+//! Draws the icons outside the tray.
 //!
 //! A contact sheet of the tray icon in its states and sizes, on a light and a
 //! dark background, and the application icon:
@@ -8,12 +8,15 @@
 //! cargo run --example icons -- app assets/icon.png 512
 //! ```
 
-use blueclaw::icon::{Body, Claw, Icon, render};
-use tiny_skia::{IntSize, Pixmap};
+use blueclaw::icon::{Claw, Icon, render};
+use tiny_skia::{FillRule, IntSize, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
-const SIZES: [u32; 6] = [16, 20, 24, 32, 36, 48];
-/// Every icon is enlarged, without smoothing, to fit a cell of this size.
-const CELL: u32 = 100;
+/// The Windows tray at 100%, 125%, 150% and 200% scaling, and the macOS menu bar.
+const SIZES: [(u32, u32); 5] = [(16, 16), (20, 20), (24, 24), (32, 32), (58, 36)];
+/// Every icon is enlarged, without smoothing, to fit a cell of this size with
+/// a margin around it.
+const CELL: u32 = 150;
+const MARGIN: u32 = 14;
 const BACKGROUNDS: [[u8; 3]; 2] = [[236, 236, 236], [38, 38, 40]];
 
 fn level(percent: u8) -> Claw {
@@ -21,19 +24,19 @@ fn level(percent: u8) -> Claw {
 }
 
 fn states() -> Vec<Icon> {
-    let normal = |left, right| Icon { left, right, body: Body::Normal, layer: None };
+    let claws = |left, right| Icon { left, right, connected: true, layer: None };
     vec![
         Icon::OFFLINE,
-        normal(Claw::Unknown, Claw::Unknown),
-        normal(level(100), level(100)),
-        normal(level(75), level(40)),
-        normal(level(20), level(5)),
-        normal(level(1), level(99)),
-        normal(Claw::Level { percent: 60, charging: true }, level(0)),
-        normal(level(50), Claw::Unknown),
-        Icon { layer: Some(1), ..normal(level(80), level(60)) },
-        Icon { layer: Some(8), ..normal(level(80), level(60)) },
-        Icon { body: Body::Away, ..normal(level(80), level(60)) },
+        claws(Claw::Unknown, Claw::Unknown),
+        claws(level(100), level(100)),
+        claws(level(75), level(40)),
+        claws(level(20), level(5)),
+        claws(level(1), level(99)),
+        claws(Claw::Level { percent: 60, charging: true }, level(0)),
+        claws(level(50), Claw::Unknown),
+        Icon { layer: Some(1), ..claws(level(80), level(60)) },
+        Icon { layer: Some(4), ..claws(level(30), level(15)) },
+        Icon { layer: Some(12), ..claws(level(100), level(100)) },
     ]
 }
 
@@ -45,17 +48,19 @@ fn sheet(path: &str) {
 
     for (row, icon) in states.iter().enumerate() {
         for (shade, background) in BACKGROUNDS.iter().enumerate() {
-            for (column, size) in SIZES.iter().enumerate() {
-                let pixels = render(icon, *size);
-                let zoom = CELL / size;
-                let margin = (CELL - size * zoom) / 2;
+            for (column, &(icon_width, icon_height)) in SIZES.iter().enumerate() {
+                let pixels = render(icon, icon_width, icon_height);
+                let zoom = (CELL - 2 * MARGIN) / icon_width.max(icon_height);
+                let (shown_width, shown_height) = (icon_width * zoom, icon_height * zoom);
+                let (margin_x, margin_y) = ((CELL - shown_width) / 2, (CELL - shown_height) / 2);
                 let cell_x = (shade * SIZES.len() + column) as u32 * CELL;
                 let cell_y = row as u32 * CELL;
                 for y in 0..CELL {
                     for x in 0..CELL {
-                        let inside = x >= margin && y >= margin && x < margin + size * zoom && y < margin + size * zoom;
+                        let inside = (margin_x..margin_x + shown_width).contains(&x)
+                            && (margin_y..margin_y + shown_height).contains(&y);
                         let source = if inside {
-                            let index = (((y - margin) / zoom * size + (x - margin) / zoom) * 4) as usize;
+                            let index = (((y - margin_y) / zoom * icon_width + (x - margin_x) / zoom) * 4) as usize;
                             [pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]]
                         } else {
                             [0; 4]
@@ -76,25 +81,65 @@ fn sheet(path: &str) {
 
     let size = IntSize::from_wh(width, height).expect("the sheet has cells");
     let sheet = Pixmap::from_vec(sheet, size).expect("the sheet buffer matches its size");
-    sheet.save_png(&path).expect("the sheet can be written");
+    sheet.save_png(path).expect("the sheet can be written");
     println!("wrote {path}");
 }
 
-/// The crab with both claws full, on a transparent background.
+/// The application icon: the whole crab, on a transparent background. The
+/// tray shows only its claws; this is what Finder and the installer show.
 fn app_icon(path: &str, size: u32) {
-    let full = Claw::Level { percent: 100, charging: false };
-    let crab = Icon { left: full, right: full, body: Body::Normal, layer: None };
-    let mut pixels = render(&crab, size);
-    // `render` gives straight alpha; the PNG encoder expects premultiplied.
-    for pixel in pixels.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = (u32::from(*channel) * alpha / 255) as u8;
-        }
+    /// The crab is laid out on a square of this many units.
+    const GRID: f32 = 32.0;
+    // Arms, eye stalks and legs of the left side; each is mirrored for the right.
+    const LIMBS: [((f32, f32), (f32, f32)); 5] = [
+        ((8.5, 14.0), (11.0, 19.5)),
+        ((13.0, 15.0), (13.5, 18.0)),
+        ((9.0, 23.5), (4.5, 24.5)),
+        ((9.5, 26.0), (5.5, 28.5)),
+        ((11.5, 27.5), (9.0, 30.5)),
+    ];
+    const CLAW_CENTRE: (f32, f32) = (7.0, 9.0);
+    const CLAW_RADIUS: f32 = 6.0;
+    /// The pincer's mouth, in degrees counter-clockwise from pointing at the crab's middle.
+    const CLAW_MOUTH: (f32, f32) = (20.0, 75.0);
+
+    let mut blue = Paint::default();
+    blue.set_color_rgba8(30, 144, 255, 255);
+    let scale = Transform::from_scale(size as f32 / GRID, size as f32 / GRID);
+    let mut crab = Pixmap::new(size, size).expect("the icon size is not zero");
+
+    let mut limbs = PathBuilder::new();
+    for ((from_x, from_y), (to_x, to_y)) in LIMBS {
+        limbs.move_to(from_x, from_y);
+        limbs.line_to(to_x, to_y);
+        limbs.move_to(GRID - from_x, from_y);
+        limbs.line_to(GRID - to_x, to_y);
     }
-    let size = IntSize::from_wh(size, size).expect("the icon size is not zero");
-    let icon = Pixmap::from_vec(pixels, size).expect("the icon buffer matches its size");
-    icon.save_png(path).expect("the icon can be written");
+    let limbs = limbs.finish().expect("the limbs have segments");
+    let round = Stroke { width: 1.8, line_cap: LineCap::Round, ..Stroke::default() };
+    crab.stroke_path(&limbs, &blue, &round, scale, None);
+
+    let mut body = PathBuilder::new();
+    body.push_oval(Rect::from_ltrb(7.5, 16.5, 24.5, 28.5).expect("the shell has an area"));
+    body.push_circle(13.0, 15.0, 1.5);
+    body.push_circle(19.0, 15.0, 1.5);
+    crab.fill_path(&body.finish().expect("the body has shapes"), &blue, FillRule::Winding, scale, None);
+
+    for mirrored in [false, true] {
+        let across = |x: f32| if mirrored { GRID - x } else { x };
+        let mut claw = PathBuilder::new();
+        claw.move_to(across(CLAW_CENTRE.0), CLAW_CENTRE.1);
+        // Around the disc from one lip of the mouth to the other, the long way.
+        for step in 0..=40_u8 {
+            let turn = f32::from(step) / 40.0;
+            let angle = (CLAW_MOUTH.1 + turn * (360.0 - (CLAW_MOUTH.1 - CLAW_MOUTH.0))).to_radians();
+            claw.line_to(across(CLAW_CENTRE.0 + CLAW_RADIUS * angle.cos()), CLAW_CENTRE.1 - CLAW_RADIUS * angle.sin());
+        }
+        claw.close();
+        crab.fill_path(&claw.finish().expect("the claw has points"), &blue, FillRule::Winding, scale, None);
+    }
+
+    crab.save_png(path).expect("the icon can be written");
     println!("wrote {path}");
 }
 
