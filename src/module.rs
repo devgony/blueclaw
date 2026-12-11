@@ -63,6 +63,8 @@ pub enum Focus {
     Here,
     /// Another BLE host receives it.
     Elsewhere,
+    /// The BLE profile is known but this host's profile could not be identified.
+    Unknown,
     /// The keyboard types over USB, to whichever machine it is plugged into.
     Usb,
     /// The keyboard has no output selected.
@@ -72,7 +74,8 @@ pub enum Focus {
 pub fn focus(state: State, host_profile: Option<u8>) -> Focus {
     match state.output {
         Output::Ble { profile } if host_profile == Some(profile) => Focus::Here,
-        Output::Ble { .. } => Focus::Elsewhere,
+        Output::Ble { .. } if host_profile.is_some() => Focus::Elsewhere,
+        Output::Ble { .. } => Focus::Unknown,
         Output::Usb => Focus::Usb,
         Output::None => Focus::Nowhere,
     }
@@ -114,7 +117,7 @@ mod tests {
         let ble = State::decode(&[1, 2, 0, 0]).unwrap();
         assert_eq!(focus(ble, Some(0)), Focus::Here);
         assert_eq!(focus(ble, Some(1)), Focus::Elsewhere);
-        assert_eq!(focus(ble, None), Focus::Elsewhere);
+        assert_eq!(focus(ble, None), Focus::Unknown);
     }
 
     #[test]

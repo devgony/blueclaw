@@ -8,7 +8,8 @@
 //! cargo run --example icons -- app assets/icon.png 512
 //! ```
 
-use blueclaw::icon::{Claw, Icon, render};
+use blueclaw::config::Thresholds;
+use blueclaw::icon::{Icon, render};
 use tiny_skia::{FillRule, IntSize, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 /// The Windows tray at 100%, 125%, 150% and 200% scaling, and the macOS menu bar.
@@ -19,24 +20,29 @@ const CELL: u32 = 150;
 const MARGIN: u32 = 14;
 const BACKGROUNDS: [[u8; 3]; 2] = [[236, 236, 236], [38, 38, 40]];
 
-fn level(percent: u8) -> Claw {
-    Claw::Level { percent, charging: false }
-}
-
-fn states() -> Vec<Icon> {
-    let claws = |left, right| Icon { left, right, connected: true, layer: None };
-    vec![
-        Icon::OFFLINE,
-        claws(Claw::Unknown, Claw::Unknown),
-        claws(level(100), level(100)),
-        claws(level(75), level(40)),
-        claws(level(20), level(5)),
-        claws(level(1), level(99)),
-        claws(Claw::Level { percent: 60, charging: true }, level(0)),
-        claws(level(50), Claw::Unknown),
-        Icon { layer: Some(1), ..claws(level(80), level(60)) },
-        Icon { layer: Some(4), ..claws(level(30), level(15)) },
-        Icon { layer: Some(12), ..claws(level(100), level(100)) },
+fn states() -> [Icon; 13] {
+    let thresholds = Thresholds::default();
+    let battery = |left, right, layer| Icon::Battery { left, right, thresholds, layer };
+    [
+        Icon::Offline,
+        battery(None, None, None),
+        battery(Some(100), Some(100), None),
+        // Ordinary ZMK fallback: only battery readings, no firmware badge.
+        battery(Some(75), Some(40), None),
+        battery(Some(21), Some(20), None),
+        battery(Some(11), Some(10), None),
+        battery(Some(0), None, None),
+        battery(Some(50), None, None),
+        Icon::Battery {
+            left: Some(35),
+            right: Some(15),
+            thresholds: Thresholds::new(35, 15).expect("the examples use valid thresholds"),
+            layer: None,
+        },
+        battery(Some(80), Some(15), Some(4)),
+        Icon::OtherProfile(0),
+        Icon::OtherProfile(12),
+        Icon::OtherProfile(255),
     ]
 }
 
@@ -47,12 +53,12 @@ fn sheet(path: &str) {
     let mut sheet = vec![0_u8; (width * height * 4) as usize];
 
     for (row, icon) in states.iter().enumerate() {
-        for (shade, background) in BACKGROUNDS.iter().enumerate() {
-            for (column, &(icon_width, icon_height)) in SIZES.iter().enumerate() {
-                let pixels = render(icon, icon_width, icon_height);
-                let zoom = (CELL - 2 * MARGIN) / icon_width.max(icon_height);
-                let (shown_width, shown_height) = (icon_width * zoom, icon_height * zoom);
-                let (margin_x, margin_y) = ((CELL - shown_width) / 2, (CELL - shown_height) / 2);
+        for (column, &(icon_width, icon_height)) in SIZES.iter().enumerate() {
+            let pixels = render(icon, icon_width, icon_height);
+            let zoom = (CELL - 2 * MARGIN) / icon_width.max(icon_height);
+            let (shown_width, shown_height) = (icon_width * zoom, icon_height * zoom);
+            let (margin_x, margin_y) = ((CELL - shown_width) / 2, (CELL - shown_height) / 2);
+            for (shade, background) in BACKGROUNDS.iter().enumerate() {
                 let cell_x = (shade * SIZES.len() + column) as u32 * CELL;
                 let cell_y = row as u32 * CELL;
                 for y in 0..CELL {

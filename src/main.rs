@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
 use blueclaw::battery::Source;
 use blueclaw::ble;
-use blueclaw::config::{self, Config};
+use blueclaw::config::{self, Config, Thresholds};
 use blueclaw::history::History;
 use blueclaw::icon;
 use blueclaw::model::{self, Command, Model};
@@ -30,6 +30,8 @@ const GUIDE: &str = "guide";
 const SHOW_LAYER: &str = "show-layer";
 const MOST_RECENT: &str = "most-recent";
 const START_AT_LOGIN: &str = "start-at-login";
+const WARNING_THRESHOLD: &str = "warning-threshold:";
+const CRITICAL_THRESHOLD: &str = "critical-threshold:";
 // Menu ids about one keyboard end in that keyboard's id, which may itself
 // contain colons.
 /// `keyboard:<id>`: pin the keyboard.
@@ -114,6 +116,58 @@ fn half_name(source: Source) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BatteryThreshold {
+    Warning,
+    Critical,
+}
+
+impl BatteryThreshold {
+    fn value(self, thresholds: Thresholds) -> u8 {
+        match self {
+            Self::Warning => thresholds.warning(),
+            Self::Critical => thresholds.critical(),
+        }
+    }
+
+    fn with_value(self, thresholds: Thresholds, value: u8) -> Option<Thresholds> {
+        match self {
+            Self::Warning => Thresholds::new(value, thresholds.critical()),
+            Self::Critical => Thresholds::new(thresholds.warning(), value),
+        }
+    }
+
+    fn choose(self, thresholds: Thresholds, choice: &str) -> Option<Thresholds> {
+        let value = match choice {
+            "decrease" => self.value(thresholds).checked_sub(1)?,
+            "increase" => self.value(thresholds).checked_add(1)?,
+            percent => percent.parse().ok()?,
+        };
+        self.with_value(thresholds, value)
+    }
+}
+
+fn threshold_menu(color: BatteryThreshold, thresholds: Thresholds) -> Submenu {
+    let (label, prefix, presets): (&str, &str, &[u8]) = match color {
+        BatteryThreshold::Warning => ("Yellow threshold", WARNING_THRESHOLD, &[10, 15, 20, 25, 30, 40]),
+        BatteryThreshold::Critical => ("Red threshold", CRITICAL_THRESHOLD, &[0, 5, 10, 15, 20]),
+    };
+    let current = color.value(thresholds);
+    let menu = Submenu::new(format!("{label}: {current}%"), true);
+    for &value in presets {
+        let id = format!("{prefix}{value}");
+        let label = format!("{value}%");
+        let enabled = color.with_value(thresholds, value).is_some();
+        add_to(&menu, &CheckMenuItem::with_id(id, label, enabled, value == current, None));
+    }
+    add_to(&menu, &PredefinedMenuItem::separator());
+    for (action, label) in [("decrease", "Decrease by 1%"), ("increase", "Increase by 1%")] {
+        let enabled = color.choose(thresholds, action).is_some();
+        add_to(&menu, &MenuItem::with_id(format!("{prefix}{action}"), label, enabled, None));
+    }
+    menu
+}
+
 /// `start_at_login` is `None` when the login item cannot be managed.
 fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
     let menu = Menu::new();
@@ -145,6 +199,10 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
         let id = format!("{CORRECTION}{}", keyboard.id);
         add(&menu, &CheckMenuItem::with_id(id, "Correct for the LiPo curve", true, keyboard.correction, None));
     }
+    let colors = Submenu::new("Battery colors", true);
+    add_to(&colors, &threshold_menu(BatteryThreshold::Warning, model.thresholds));
+    add_to(&colors, &threshold_menu(BatteryThreshold::Critical, model.thresholds));
+    add(&menu, &colors);
     add(&menu, &CheckMenuItem::with_id(SHOW_LAYER, "Show the layer on the icon", true, model.show_layer, None));
     if model.setup_hint {
         add(&menu, &MenuItem::with_id(GUIDE, "Other half missing? Firmware setup…", true, None));
@@ -169,6 +227,15 @@ fn keyboard_command(id: &str) -> Option<Command> {
     let left = fields.next()?.parse().ok()?;
     let right = fields.next()?.parse().ok()?;
     Some(Command::SetSides { id: fields.next()?.to_owned(), left, right })
+}
+
+fn threshold_command(id: &str, thresholds: Thresholds) -> Option<Command> {
+    let (color, choice) = if let Some(choice) = id.strip_prefix(WARNING_THRESHOLD) {
+        (BatteryThreshold::Warning, choice)
+    } else {
+        (BatteryThreshold::Critical, id.strip_prefix(CRITICAL_THRESHOLD)?)
+    };
+    color.choose(thresholds, choice).map(Command::SetThresholds)
 }
 
 fn open_in_browser(url: &str) {
@@ -241,7 +308,7 @@ impl App {
             START_AT_LOGIN => return self.toggle_start_at_login(),
             SHOW_LAYER => Command::ToggleShowLayer,
             MOST_RECENT => Command::Pin(None),
-            _ => match keyboard_command(id) {
+            _ => match keyboard_command(id).or_else(|| threshold_command(id, self.menu.as_ref()?.thresholds)) {
                 Some(command) => command,
                 None => return,
             },
@@ -256,7 +323,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         match cause {
             // The tray icon can only be created once the event loop runs.
-            StartCause::Init => match TrayIconBuilder::new().with_icon(tray_image(&icon::Icon::OFFLINE)).build() {
+            StartCause::Init => match TrayIconBuilder::new().with_icon(tray_image(&icon::Icon::Offline)).build() {
                 Ok(tray) => self.tray = Some(tray),
                 Err(error) => {
                     eprintln!("blueclaw: cannot create the tray icon: {error}");
@@ -377,5 +444,41 @@ mod tests {
         assert_eq!(keyboard_command("sides:left:right:kbd"), None);
         assert_eq!(keyboard_command("sides:central"), None);
         assert_eq!(keyboard_command(QUIT), None);
+    }
+
+    #[test]
+    fn a_threshold_choice_changes_only_the_selected_color() {
+        let thresholds = Thresholds::new(33, 13).unwrap();
+        for (id, warning, critical) in [
+            ("warning-threshold:25", 25, 13),
+            ("critical-threshold:5", 33, 5),
+            ("warning-threshold:decrease", 32, 13),
+            ("critical-threshold:increase", 33, 14),
+        ] {
+            assert_eq!(
+                threshold_command(id, thresholds),
+                Some(Command::SetThresholds(Thresholds::new(warning, critical).unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn stale_or_invalid_threshold_choices_cannot_cross_the_bounds() {
+        let adjacent = Thresholds::new(20, 19).unwrap();
+        for id in [
+            "warning-threshold:decrease",
+            "warning-threshold:10",
+            "critical-threshold:increase",
+            "critical-threshold:21",
+            "warning-threshold:101",
+            "critical-threshold:-1",
+            "critical-threshold:5:extra",
+            QUIT,
+        ] {
+            assert_eq!(threshold_command(id, adjacent), None);
+        }
+        let extremes = Thresholds::new(100, 0).unwrap();
+        assert_eq!(threshold_command("warning-threshold:increase", extremes), None);
+        assert_eq!(threshold_command("critical-threshold:decrease", extremes), None);
     }
 }

@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use crate::battery::{self, Sample, Source};
 use crate::ble::Event;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Thresholds};
 use crate::history::History;
-use crate::icon::{Claw, Icon};
+use crate::icon::Icon;
 use crate::module::{self, Focus};
 
 const DAY: u64 = 24 * 60 * 60;
@@ -58,6 +58,7 @@ pub enum Command {
     SetSides { id: String, left: Source, right: Source },
     ToggleCorrection { id: String },
     ToggleShowLayer,
+    SetThresholds(Thresholds),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub struct Menu {
     pub keyboards: Vec<Choice>,
     pub keyboard: Option<KeyboardMenu>,
     pub show_layer: bool,
+    pub thresholds: Thresholds,
     /// The shown keyboard reports no second half: point at the firmware
     /// options that turn it on.
     pub setup_hint: bool,
@@ -189,6 +191,7 @@ impl Model {
         match command {
             Command::Pin(id) => self.config.pinned = id,
             Command::ToggleShowLayer => self.config.show_layer = !self.config.show_layer,
+            Command::SetThresholds(thresholds) => self.config.thresholds = thresholds,
             Command::SetSides { id, left, right } => {
                 let settings = self.config.keyboards.entry(id).or_default();
                 (settings.left, settings.right) = (left, right);
@@ -218,11 +221,11 @@ impl Model {
         if settings.correction { battery::corrected(raw, settings.cutoff_mv) } else { raw }
     }
 
-    fn half_line(&self, id: &str, keyboard: &Keyboard, label: &str, source: Source, now: u64) -> String {
-        let settings = self.config.keyboard(id);
+    fn half_line(&self, id: &str, keyboard: &Keyboard, label: &str, source: Source, now: u64) -> (Option<u8>, String) {
         let Some(&raw) = keyboard.levels.get(&source) else {
-            return format!("{label}: no reading");
+            return (None, format!("{label}: no reading"));
         };
+        let settings = self.config.keyboard(id);
         let percent = Self::percent(settings, raw);
         let outlook = battery::outlook(self.history.samples(id, source), |raw| Self::percent(settings, raw));
 
@@ -240,7 +243,7 @@ impl Model {
             line.push_str(" — ");
             line.push_str(&notes.join(", "));
         }
-        line
+        (Some(percent), line)
     }
 
     /// Everything the tray shows at `now` (unix seconds).
@@ -260,13 +263,14 @@ impl Model {
         let Some((id, keyboard)) = self.shown() else {
             let status = self.blocked.clone().unwrap_or_else(|| "No keyboard connected".into());
             return View {
-                icon: Icon::OFFLINE,
+                icon: Icon::Offline,
                 tooltip: format!("blueclaw — {status}"),
                 menu: Menu {
                     lines: vec![status],
                     keyboards,
                     keyboard: None,
                     show_layer: self.config.show_layer,
+                    thresholds: self.config.thresholds,
                     setup_hint: false,
                 },
             };
@@ -274,47 +278,42 @@ impl Model {
 
         let settings = self.config.keyboard(id);
         let (left, right) = (settings.left, settings.right);
-        let claw = |source: Source| match keyboard.levels.get(&source) {
-            None => Claw::Unknown,
-            Some(&raw) => Claw::Level {
-                percent: Self::percent(settings, raw),
-                charging: battery::outlook(self.history.samples(id, source), |raw| raw).charging,
-            },
-        };
+        let (left_percent, left_line) = self.half_line(id, keyboard, "Left", left, now);
+        let (right_percent, right_line) = self.half_line(id, keyboard, "Right", right, now);
         let focus = keyboard.state.map(|state| (state, module::focus(state, keyboard.host_profile)));
-        // Where the keyboard types is told in the menu; the icon is all battery.
-        let icon = Icon {
-            left: claw(left),
-            right: claw(right),
-            connected: true,
-            layer: match focus {
-                Some((state, Focus::Here)) if self.config.show_layer && state.layer > 0 => Some(state.layer),
-                _ => None,
+        // The selected BLE slot can change even with USB active or no output.
+        // A missing host-profile reading is not evidence of a mismatch.
+        let icon = match (focus, keyboard.host_profile) {
+            (Some((state, _)), Some(host)) if state.profile != host => Icon::OtherProfile(state.profile),
+            _ => Icon::Battery {
+                left: left_percent,
+                right: right_percent,
+                thresholds: self.config.thresholds,
+                layer: match focus {
+                    Some((state, Focus::Here)) if self.config.show_layer && state.layer != 0 => Some(state.layer),
+                    _ => None,
+                },
             },
         };
 
-        let mut lines = vec![
-            keyboard.name.clone(),
-            self.half_line(id, keyboard, "Left", left, now),
-            self.half_line(id, keyboard, "Right", right, now),
-        ];
+        let mut lines = vec![keyboard.name.clone(), left_line, right_line];
         if let Some((state, focus)) = focus {
             let profile = state.profile;
             lines.push(match focus {
                 Focus::Here => format!("Profile {profile} — typing on this device"),
                 Focus::Elsewhere => format!("Profile {profile} — typing on another device"),
+                Focus::Unknown => format!("Bluetooth output: profile {profile} — this device’s profile is unknown"),
                 Focus::Usb => format!("Typing over USB (profile {profile} selected)"),
                 Focus::Nowhere => format!("No output connected (profile {profile} selected)"),
             });
         }
 
-        let short = |source: Source| match claw(source) {
-            Claw::Unknown => "–".to_owned(),
-            Claw::Level { percent, .. } => format!("{percent}%"),
-        };
-        let mut tooltip = format!("{} — L {} · R {}", keyboard.name, short(left), short(right));
-        if let Some(layer) = icon.layer {
-            tooltip.push_str(&format!(" · layer {layer}"));
+        let short = |percent: Option<u8>| percent.map_or_else(|| "–".to_owned(), |p| format!("{p}%"));
+        let mut tooltip = format!("{} — L {} · R {}", keyboard.name, short(left_percent), short(right_percent));
+        match icon {
+            Icon::OtherProfile(profile) => tooltip.push_str(&format!(" · profile {profile} selected")),
+            Icon::Battery { layer: Some(layer), .. } => tooltip.push_str(&format!(" · layer {layer}")),
+            _ => {}
         }
 
         // The usual pair is on offer even before the relayed half is seen: a
@@ -339,6 +338,7 @@ impl Model {
                     correction: settings.correction,
                 }),
                 show_layer: self.config.show_layer,
+                thresholds: self.config.thresholds,
                 setup_hint: !keyboard.is_split(),
             },
         }
@@ -369,8 +369,8 @@ mod tests {
         model.apply(Event::Level { id: id.into(), source, raw, live: true }, 0);
     }
 
-    fn claw(percent: u8) -> Claw {
-        Claw::Level { percent, charging: false }
+    fn battery(left: Option<u8>, right: Option<u8>, layer: Option<u8>) -> Icon {
+        Icon::Battery { left, right, thresholds: Thresholds::default(), layer }
     }
 
     const P0: Source = Source::Peripheral(0);
@@ -379,12 +379,12 @@ mod tests {
     #[test]
     fn nothing_connected_is_the_offline_icon() {
         let mut model = model("offline");
-        assert_eq!(model.view(0).icon, Icon::OFFLINE);
+        assert_eq!(model.view(0).icon, Icon::Offline);
         assert_eq!(model.view(0).menu.lines, ["No keyboard connected"]);
 
         connect(&mut model, "kbd");
         model.apply(Event::Unavailable { reason: "Bluetooth is off".into() }, 0);
-        assert_eq!(model.view(0).icon, Icon::OFFLINE);
+        assert_eq!(model.view(0).icon, Icon::Offline);
         assert_eq!(model.view(0).menu.lines, ["Bluetooth is off"]);
         model.apply(Event::Available, 0);
         assert_eq!(model.view(0).menu.lines, ["No keyboard connected"]);
@@ -398,13 +398,13 @@ mod tests {
         read(&mut model, "kbd", P0, 0);
         // The relayed half has no reading yet, but it is still the right claw.
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (claw(100), Claw::Unknown));
+        assert_eq!(view.icon, battery(Some(100), None, None));
         assert!(!view.menu.setup_hint);
         assert_eq!(view.menu.lines[2], "Right: no reading");
 
         notify(&mut model, "kbd", P0, 40);
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (claw(100), claw(18)));
+        assert_eq!(view.icon, battery(Some(100), Some(18), None));
         assert_eq!(view.tooltip, "KBD — L 100% · R 18%");
         assert_eq!(view.menu.lines[2], "Right: 18% (ZMK 40%)");
         let keyboard = view.menu.keyboard.unwrap();
@@ -413,7 +413,7 @@ mod tests {
 
         model.run(Command::SetSides { id: "kbd".into(), left: P0, right: Source::Central }).unwrap();
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (claw(18), claw(100)));
+        assert_eq!(view.icon, battery(Some(18), Some(100), None));
     }
 
     #[test]
@@ -425,14 +425,14 @@ mod tests {
         read(&mut model, "kbd", P0, 100);
         read(&mut model, "kbd", P1, 0);
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (claw(100), claw(100)));
+        assert_eq!(view.icon, battery(Some(100), Some(100), None));
         assert_eq!(view.menu.keyboard.unwrap().layouts.len(), 6);
 
         // Behind a dongle the user puts the two relayed halves on the claws.
         notify(&mut model, "kbd", P1, 40);
         model.run(Command::SetSides { id: "kbd".into(), left: P0, right: P1 }).unwrap();
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (claw(100), claw(18)));
+        assert_eq!(view.icon, battery(Some(100), Some(18), None));
     }
 
     #[test]
@@ -442,12 +442,12 @@ mod tests {
         read(&mut model, "kbd", Source::Central, 100);
         let view = model.view(0);
         assert!(view.menu.setup_hint);
-        assert_eq!((view.icon.left, view.icon.right), (claw(100), Claw::Unknown));
+        assert_eq!(view.icon, battery(Some(100), None, None));
         // The usual pair can still be swapped, for a central half on the right.
         assert_eq!(view.menu.keyboard.unwrap().layouts, [(Source::Central, P0), (P0, Source::Central)]);
         model.run(Command::SetSides { id: "kbd".into(), left: P0, right: Source::Central }).unwrap();
         let view = model.view(0);
-        assert_eq!((view.icon.left, view.icon.right), (Claw::Unknown, claw(100)));
+        assert_eq!(view.icon, battery(None, Some(100), None));
     }
 
     #[test]
@@ -455,10 +455,10 @@ mod tests {
         let mut model = model("correction");
         connect(&mut model, "kbd");
         read(&mut model, "kbd", Source::Central, 40);
-        assert_eq!(model.view(0).icon.left, claw(18));
+        assert_eq!(model.view(0).icon, battery(Some(18), None, None));
 
         model.run(Command::ToggleCorrection { id: "kbd".into() }).unwrap();
-        assert_eq!(model.view(0).icon.left, claw(40));
+        assert_eq!(model.view(0).icon, battery(Some(40), None, None));
         assert_eq!(model.view(0).menu.lines[1], "Left: 40%");
         let saved = Config::load(model.config_path.as_ref().unwrap()).unwrap();
         assert!(!saved.keyboard("kbd").correction);
@@ -529,30 +529,31 @@ mod tests {
         // Typing to this host on layer 2.
         module_state(&mut model, [1, 2, 0, 2], Some(0));
         let view = model.view(0);
-        assert_eq!(view.icon.layer, Some(2));
+        assert_eq!(view.icon, battery(Some(100), None, Some(2)));
         assert_eq!(view.menu.lines[3], "Profile 0 — typing on this device");
         assert_eq!(view.tooltip, "KBD — L 100% · R – · layer 2");
 
         // The base layer gets no badge.
         module_state(&mut model, [1, 2, 0, 0], Some(0));
-        assert_eq!(model.view(0).icon.layer, None);
+        assert_eq!(model.view(0).icon, battery(Some(100), None, None));
 
         // Typing to the host on profile 1: this host only watches.
         module_state(&mut model, [1, 2, 1, 2], Some(0));
         let view = model.view(0);
-        assert_eq!(view.icon.layer, None);
+        assert_eq!(view.icon, Icon::OtherProfile(1));
+        assert_eq!(view.tooltip, "KBD — L 100% · R – · profile 1 selected");
         assert_eq!(view.menu.lines[3], "Profile 1 — typing on another device");
 
         // Plugged in: keys go over USB even though this host's profile is selected.
         module_state(&mut model, [1, 1, 0, 2], Some(0));
         let view = model.view(0);
-        assert_eq!(view.icon.layer, None);
+        assert_eq!(view.icon, battery(Some(100), None, None));
         assert_eq!(view.menu.lines[3], "Typing over USB (profile 0 selected)");
 
         // A format from newer firmware: battery only.
         module_state(&mut model, [9, 2, 0, 2], Some(0));
         let view = model.view(0);
-        assert_eq!(view.icon.layer, None);
+        assert_eq!(view.icon, battery(Some(100), None, None));
         assert_eq!(view.menu.lines.len(), 3);
     }
 
@@ -562,10 +563,54 @@ mod tests {
         connect(&mut model, "kbd");
         read(&mut model, "kbd", Source::Central, 100);
         module_state(&mut model, [1, 2, 0, 3], Some(0));
-        assert_eq!(model.view(0).icon.layer, Some(3));
+        assert_eq!(model.view(0).icon, battery(Some(100), None, Some(3)));
         model.run(Command::ToggleShowLayer).unwrap();
-        assert_eq!(model.view(0).icon.layer, None);
+        assert_eq!(model.view(0).icon, battery(Some(100), None, None));
         assert!(!model.view(0).menu.show_layer);
+        module_state(&mut model, [1, 2, 0, 3], Some(1));
+        assert_eq!(model.view(0).icon, Icon::OtherProfile(0), "the layer setting does not hide the profile");
+    }
+
+    #[test]
+    fn a_late_host_read_and_route_changes_update_the_badge_without_reconnecting() {
+        let mut model = model("profile-switch");
+        connect(&mut model, "kbd");
+        read(&mut model, "kbd", Source::Central, 100);
+        let active = module::State::decode(&[1, 2, 12, 4]);
+        model.apply(Event::Module { id: "kbd".into(), state: active, live: true }, 0);
+        let view = model.view(0);
+        assert_eq!(view.icon, battery(Some(100), None, None));
+        assert_eq!(view.menu.lines[3], "Bluetooth output: profile 12 — this device’s profile is unknown");
+        model.apply(Event::HostProfile { id: "kbd".into(), profile: Some(0) }, 0);
+        assert_eq!(model.view(0).icon, Icon::OtherProfile(12));
+
+        for transport in [0, 1] {
+            module_state(&mut model, [1, transport, 3, 4], Some(0));
+            assert_eq!(model.view(0).icon, Icon::OtherProfile(3), "selected slot is known even without BLE output");
+            module_state(&mut model, [1, transport, 0, 4], Some(0));
+            assert_eq!(model.view(0).icon, battery(Some(100), None, None));
+        }
+        module_state(&mut model, [1, 2, 0, 4], Some(0));
+        assert_eq!(model.view(0).icon, battery(Some(100), None, Some(4)));
+        model.apply(Event::Disconnected { id: "kbd".into() }, 0);
+        assert_eq!(model.view(0).icon, Icon::Offline);
+        connect(&mut model, "kbd");
+        assert_eq!(model.view(0).icon, battery(None, None, None));
+    }
+
+    #[test]
+    fn thresholds_apply_to_live_readings_and_persist_even_when_set_offline() {
+        let mut model = model("thresholds");
+        let custom = Thresholds::new(35, 15).unwrap();
+        model.run(Command::SetThresholds(custom)).unwrap();
+        assert_eq!(model.view(0).menu.thresholds, custom);
+        connect(&mut model, "kbd");
+        read(&mut model, "kbd", Source::Central, 40);
+        assert_eq!(model.view(0).icon, Icon::Battery { left: Some(18), right: None, thresholds: custom, layer: None });
+        let changed = Thresholds::new(30, 20).unwrap();
+        model.run(Command::SetThresholds(changed)).unwrap();
+        assert_eq!(model.view(0).icon, Icon::Battery { left: Some(18), right: None, thresholds: changed, layer: None });
+        assert_eq!(Config::load(model.config_path.as_ref().unwrap()).unwrap().thresholds, changed);
     }
 
     #[test]
@@ -580,10 +625,10 @@ mod tests {
 
         // One reading up is not a charge yet; the next one settles it.
         model.apply(level(58), 2 * DAY + 60);
-        assert_eq!(model.view(2 * DAY + 60).icon.left, Claw::Level { percent: 58, charging: false });
+        assert!(!model.view(2 * DAY + 60).menu.lines[1].contains("charging"));
         model.apply(level(70), 2 * DAY + 120);
         let view = model.view(2 * DAY + 120);
-        assert_eq!(view.icon.left, Claw::Level { percent: 70, charging: true });
+        assert_eq!(view.icon, battery(Some(70), None, None));
         assert_eq!(view.menu.lines[1], "Left: 70% — charging");
 
         model.apply(level(66), 3 * DAY);

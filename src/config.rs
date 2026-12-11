@@ -9,6 +9,57 @@ use serde::{Deserialize, Serialize};
 
 use crate::battery::{CUTOFF_RANGE_MV, DEFAULT_CUTOFF_MV, Source};
 
+/// Battery percentages at or below which the claws turn yellow or red.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Thresholds {
+    warning: u8,
+    critical: u8,
+}
+
+impl Thresholds {
+    pub fn new(warning: u8, critical: u8) -> Option<Self> {
+        (critical < warning && warning <= 100).then_some(Self { warning, critical })
+    }
+
+    pub fn warning(self) -> u8 {
+        self.warning
+    }
+
+    pub fn critical(self) -> u8 {
+        self.critical
+    }
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self { warning: 20, critical: 10 }
+    }
+}
+
+impl<'de> Deserialize<'de> for Thresholds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A bad threshold pair must not fall back to defaults for the rest of the file.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Settings {
+            Percentages { warning: Option<i64>, critical: Option<i64> },
+            Invalid(serde::de::IgnoredAny),
+        }
+
+        let defaults = Self::default();
+        let (warning, critical) = match Settings::deserialize(deserializer)? {
+            Settings::Percentages { warning, critical } => (warning, critical),
+            Settings::Invalid(_invalid) => return Ok(defaults),
+        };
+        let warning = u8::try_from(warning.unwrap_or(defaults.warning.into()));
+        let critical = u8::try_from(critical.unwrap_or(defaults.critical.into()));
+        Ok(match (warning, critical) {
+            (Ok(warning), Ok(critical)) => Self::new(warning, critical).unwrap_or(defaults),
+            _ => defaults,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -16,13 +67,15 @@ pub struct Config {
     pub pinned: Option<String>,
     /// Draw the active layer on the icon (needs the firmware module).
     pub show_layer: bool,
+    /// Global battery color thresholds for every keyboard.
+    pub thresholds: Thresholds,
     /// Settings per keyboard id.
     pub keyboards: BTreeMap<String, Keyboard>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { pinned: None, show_layer: true, keyboards: BTreeMap::new() }
+        Self { pinned: None, show_layer: true, thresholds: Thresholds::default(), keyboards: BTreeMap::new() }
     }
 }
 
@@ -135,12 +188,48 @@ mod tests {
         let config = Config::parse("[keyboards.abc]\nleft = \"peripheral0\"\nright = \"central\"\n").unwrap();
         assert!(config.show_layer);
         assert_eq!(config.pinned, None);
+        assert_eq!((config.thresholds.warning(), config.thresholds.critical()), (20, 10));
         assert_eq!(
             config.keyboard("abc"),
             Keyboard { left: Source::Peripheral(0), right: Source::Central, ..Keyboard::default() }
         );
         assert_eq!(config.keyboard("unknown"), Keyboard::default());
         assert!(Config::parse("[keyboards.abc]\nleft = \"left\"\n").is_err());
+    }
+
+    #[test]
+    fn a_partial_threshold_table_uses_the_other_default() {
+        let warning = Config::parse("[thresholds]\nwarning = 27\n").unwrap().thresholds;
+        assert_eq!((warning.warning(), warning.critical()), (27, 10));
+        let critical = Config::parse("[thresholds]\ncritical = 0\n").unwrap().thresholds;
+        assert_eq!((critical.warning(), critical.critical()), (20, 0));
+    }
+
+    #[test]
+    fn thresholds_require_distinct_ordered_percentages() {
+        assert!(Thresholds::new(1, 0).is_some());
+        assert!(Thresholds::new(100, 99).is_some());
+        for (warning, critical) in [(0, 0), (20, 20), (20, 21), (101, 99), (255, 0)] {
+            assert_eq!(Thresholds::new(warning, critical), None);
+        }
+    }
+
+    #[test]
+    fn invalid_thresholds_do_not_discard_other_settings() {
+        let existing = "pinned = \"a\"\nshow_layer = false\n[keyboards.a]\ncorrection = false\n";
+        let expected = Config::parse(existing).unwrap();
+        for invalid in [
+            "warning = -1",
+            "critical = -1",
+            "warning = 101",
+            "warning = 276",
+            "critical = 10.5",
+            "warning = 10",
+            "warning = 15\ncritical = 16",
+        ] {
+            let text = format!("{existing}[thresholds]\n{invalid}\n");
+            assert_eq!(Config::parse(&text).unwrap(), expected, "{invalid}");
+        }
     }
 
     #[test]
@@ -153,7 +242,12 @@ mod tests {
     #[test]
     fn saved_settings_load_back() {
         let path = scratch("saved");
-        let mut config = Config { pinned: Some("DD:D6".into()), show_layer: false, ..Config::default() };
+        let mut config = Config {
+            pinned: Some("DD:D6".into()),
+            show_layer: false,
+            thresholds: Thresholds::new(37, 12).unwrap(),
+            ..Config::default()
+        };
         config.keyboards.insert(
             "DD:D6".into(),
             Keyboard { left: Source::Peripheral(1), right: Source::Peripheral(0), correction: false, cutoff_mv: 3500 },
