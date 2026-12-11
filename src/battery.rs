@@ -99,12 +99,17 @@ pub const CUTOFF_RANGE_MV: std::ops::RangeInclusive<u16> = 3306..=3900;
 /// 7.5 mV band that maps to it. `None` at the clamped ends (0 and 100), where
 /// the voltage cannot be recovered.
 fn millivolts(raw: u8) -> Option<u16> {
-    (1..100).contains(&raw).then(|| (u16::from(raw) + 459) * 15 / 2 + 4)
+    (1..100)
+        .contains(&raw)
+        .then(|| (u16::from(raw) + 459) * 15 / 2 + 4)
 }
 
 fn curve_charge(mv: u16) -> f32 {
     let above = LIPO_CURVE.partition_point(|&(point, _)| point <= mv);
-    match (above.checked_sub(1).map(|below| LIPO_CURVE[below]), LIPO_CURVE.get(above)) {
+    match (
+        above.checked_sub(1).map(|below| LIPO_CURVE[below]),
+        LIPO_CURVE.get(above),
+    ) {
         (None, _) => 0.0,
         (Some((_, charge)), None) => f32::from(charge),
         (Some((low_mv, low)), Some(&(high_mv, high))) => {
@@ -202,7 +207,11 @@ pub fn outlook(samples: &[Sample], percent: impl Fn(u8) -> u8) -> Outlook {
     let days_left = (!charging && span >= MIN_SPAN && drop >= MIN_DROP)
         .then(|| f32::from(now) * (span as f32 / DAY as f32) / f32::from(drop));
 
-    Outlook { charging, charged_at, days_left }
+    Outlook {
+        charging,
+        charged_at,
+        days_left,
+    }
 }
 
 #[cfg(test)]
@@ -212,7 +221,13 @@ mod tests {
     const HOUR: u64 = 60 * 60;
 
     fn samples(readings: &[(u64, u8)]) -> Vec<Sample> {
-        readings.iter().map(|&(hours, raw)| Sample { at: hours * HOUR, raw }).collect()
+        readings
+            .iter()
+            .map(|&(hours, raw)| Sample {
+                at: hours * HOUR,
+                raw,
+            })
+            .collect()
     }
 
     #[test]
@@ -232,7 +247,11 @@ mod tests {
 
     #[test]
     fn correction_never_reorders_readings() {
-        for cutoff in [*CUTOFF_RANGE_MV.start(), DEFAULT_CUTOFF_MV, *CUTOFF_RANGE_MV.end()] {
+        for cutoff in [
+            *CUTOFF_RANGE_MV.start(),
+            DEFAULT_CUTOFF_MV,
+            *CUTOFF_RANGE_MV.end(),
+        ] {
             let mut previous = 0;
             for raw in 0..=100 {
                 let charge = corrected(raw, cutoff);
@@ -250,7 +269,11 @@ mod tests {
 
     #[test]
     fn sources_round_trip_through_text() {
-        for source in [Source::Central, Source::Peripheral(0), Source::Peripheral(12)] {
+        for source in [
+            Source::Central,
+            Source::Peripheral(0),
+            Source::Peripheral(12),
+        ] {
             assert_eq!(source.to_string().parse(), Ok(source));
         }
         assert!("left".parse::<Source>().is_err());
@@ -269,8 +292,14 @@ mod tests {
 
     #[test]
     fn no_estimate_from_too_little_history() {
-        assert_eq!(outlook(&samples(&[(0, 60), (23, 50)]), |raw| raw).days_left, None);
-        assert_eq!(outlook(&samples(&[(0, 60), (72, 58)]), |raw| raw).days_left, None);
+        assert_eq!(
+            outlook(&samples(&[(0, 60), (23, 50)]), |raw| raw).days_left,
+            None
+        );
+        assert_eq!(
+            outlook(&samples(&[(0, 60), (72, 58)]), |raw| raw).days_left,
+            None
+        );
         assert_eq!(outlook(&[], |raw| raw), Outlook::default());
     }
 
@@ -286,18 +315,39 @@ mod tests {
     fn noise_does_not_restart_the_estimate() {
         // The cell sags under load and recovers: 48 -> 51 -> 52 holds twice
         // but climbs nowhere near a charge.
-        let history = samples(&[(0, 60), (30, 50), (31, 48), (32, 51), (33, 52), (34, 50), (48, 50), (49, 49)]);
+        let history = samples(&[
+            (0, 60),
+            (30, 50),
+            (31, 48),
+            (32, 51),
+            (33, 52),
+            (34, 50),
+            (48, 50),
+            (49, 49),
+        ]);
         let outlook = outlook(&history, |raw| raw);
         assert!(!outlook.charging);
         assert_eq!(outlook.charged_at, None);
         // Still measured from the start: 11 points in 49 hours.
-        assert!(outlook.days_left.is_some_and(|days| (days - 49.0 * 49.0 / 24.0 / 11.0).abs() < 0.01));
+        assert!(
+            outlook
+                .days_left
+                .is_some_and(|days| (days - 49.0 * 49.0 / 24.0 / 11.0).abs() < 0.01)
+        );
     }
 
     #[test]
     fn estimate_restarts_after_a_charge() {
         // Drained to 40, charged to 100, unplugged at hour 12, then 6 points in 3 days.
-        let history = samples(&[(0, 45), (5, 40), (6, 70), (10, 100), (12, 96), (48, 93), (84, 90)]);
+        let history = samples(&[
+            (0, 45),
+            (5, 40),
+            (6, 70),
+            (10, 100),
+            (12, 96),
+            (48, 93),
+            (84, 90),
+        ]);
         let outlook = outlook(&history, |raw| raw);
         assert!(!outlook.charging);
         assert_eq!(outlook.charged_at, Some(12 * HOUR));
@@ -310,7 +360,9 @@ mod tests {
         // the curve those ten points were most of what the cell had.
         let history = samples(&[(0, 50), (48, 40)]);
         let raw = outlook(&history, |raw| raw).days_left.unwrap();
-        let real = outlook(&history, |raw| corrected(raw, DEFAULT_CUTOFF_MV)).days_left.unwrap();
+        let real = outlook(&history, |raw| corrected(raw, DEFAULT_CUTOFF_MV))
+            .days_left
+            .unwrap();
         assert_eq!(raw, 8.0);
         assert!(real < raw / 4.0, "{real}");
     }

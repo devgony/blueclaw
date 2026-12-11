@@ -12,7 +12,9 @@ use blueclaw::config::{self, Config, Thresholds};
 use blueclaw::history::History;
 use blueclaw::icon;
 use blueclaw::model::{self, Command, Model};
-use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
@@ -50,7 +52,9 @@ enum UserEvent {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Pixels per point of the icon. Only macOS sizes it in points; two pixels to
@@ -90,14 +94,16 @@ mod taskbar {
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+        MonitorFromWindow,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, FindWindowW, MSGFLT_ALLOW, RegisterClassW,
-        RegisterWindowMessageW, SM_CXSMICON, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, FindWindowW, MSGFLT_ALLOW,
+        RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SPI_SETWORKAREA, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows_sys::w;
     use winit::event_loop::EventLoopProxy;
@@ -124,15 +130,30 @@ mod taskbar {
             }
             let monitor = MonitorFromWindow(shell, MONITOR_DEFAULTTONEAREST);
             if MonitorFromWindow(watcher, MONITOR_DEFAULTTONULL) != monitor {
-                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
                 if GetMonitorInfoW(monitor, &mut info) == 0 {
                     return shell;
                 }
                 // Use the monitor centre, not the edge of an auto-hidden
                 // taskbar. The move can synchronously queue another refresh.
                 let area = info.rcMonitor;
-                let (x, y) = (area.left.midpoint(area.right), area.top.midpoint(area.bottom));
-                if SetWindowPos(watcher, ptr::null_mut(), x, y, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER) == 0 {
+                let (x, y) = (
+                    area.left.midpoint(area.right),
+                    area.top.midpoint(area.bottom),
+                );
+                if SetWindowPos(
+                    watcher,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                ) == 0
+                {
                     return shell;
                 }
             }
@@ -153,7 +174,12 @@ mod taskbar {
         u32::try_from(size).unwrap_or(0).max(16)
     }
 
-    unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         // The taskbar broadcasts "TaskbarCreated" when it starts, and also
         // when the scale of the primary display changes. WM_DPICHANGED is
         // about the display the watcher is on, which is the taskbar's. The
@@ -162,7 +188,9 @@ mod taskbar {
         let relevant = match message {
             WM_DPICHANGED | WM_DISPLAYCHANGE => true,
             WM_SETTINGCHANGE => wparam == SPI_SETWORKAREA as WPARAM,
-            _ => WATCH.get().is_some_and(|(taskbar_created, _)| message == *taskbar_created),
+            _ => WATCH
+                .get()
+                .is_some_and(|(taskbar_created, _)| message == *taskbar_created),
         };
         if relevant && let Some((_, proxy)) = WATCH.get() {
             // Only queued: the refresh then runs outside this call, and after
@@ -184,7 +212,10 @@ mod taskbar {
         unsafe {
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             if taskbar_created == 0 {
-                eprintln!("blueclaw: cannot register taskbar notifications: {}", std::io::Error::last_os_error());
+                eprintln!(
+                    "blueclaw: cannot register taskbar notifications: {}",
+                    std::io::Error::last_os_error()
+                );
                 return;
             }
             if WATCH.set((taskbar_created, proxy)).is_err() {
@@ -199,7 +230,10 @@ mod taskbar {
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
-                eprintln!("blueclaw: cannot register the taskbar watcher: {}", std::io::Error::last_os_error());
+                eprintln!(
+                    "blueclaw: cannot register the taskbar watcher: {}",
+                    std::io::Error::last_os_error()
+                );
                 return;
             }
             // Never shown, and one pixel: a popup has no least size, so it is
@@ -221,13 +255,18 @@ mod taskbar {
                 ptr::null(),
             );
             if window.is_null() {
-                eprintln!("blueclaw: cannot watch the taskbar: {}", std::io::Error::last_os_error());
+                eprintln!(
+                    "blueclaw: cannot watch the taskbar: {}",
+                    std::io::Error::last_os_error()
+                );
                 return;
             }
             // The taskbar runs unelevated. Let this one message of it through
             // to this window even when this process is elevated; without
             // that, such a process just does not hear of a new taskbar.
-            if ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, ptr::null_mut()) == 0 {
+            if ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, ptr::null_mut())
+                == 0
+            {
                 let error = std::io::Error::last_os_error();
                 eprintln!("blueclaw: cannot let the taskbar's message through: {error}");
             }
@@ -258,11 +297,14 @@ fn login_item() -> Option<AutoLaunch> {
 }
 
 fn add(menu: &Menu, item: &dyn IsMenuItem) {
-    menu.append(item).expect("a new item can be added to a new menu");
+    menu.append(item)
+        .expect("a new item can be added to a new menu");
 }
 
 fn add_to(submenu: &Submenu, item: &dyn IsMenuItem) {
-    submenu.append(item).expect("a new item can be added to a new menu");
+    submenu
+        .append(item)
+        .expect("a new item can be added to a new menu");
 }
 
 fn half_name(source: Source) -> String {
@@ -305,7 +347,11 @@ impl BatteryThreshold {
 
 fn threshold_menu(color: BatteryThreshold, thresholds: Thresholds) -> Submenu {
     let (label, prefix, presets): (&str, &str, &[u8]) = match color {
-        BatteryThreshold::Warning => ("Yellow threshold", WARNING_THRESHOLD, &[10, 15, 20, 25, 30, 40]),
+        BatteryThreshold::Warning => (
+            "Yellow threshold",
+            WARNING_THRESHOLD,
+            &[10, 15, 20, 25, 30, 40],
+        ),
         BatteryThreshold::Critical => ("Red threshold", CRITICAL_THRESHOLD, &[0, 5, 10, 15, 20]),
     };
     let current = color.value(thresholds);
@@ -314,12 +360,21 @@ fn threshold_menu(color: BatteryThreshold, thresholds: Thresholds) -> Submenu {
         let id = format!("{prefix}{value}");
         let label = format!("{value}%");
         let enabled = color.with_value(thresholds, value).is_some();
-        add_to(&menu, &CheckMenuItem::with_id(id, label, enabled, value == current, None));
+        add_to(
+            &menu,
+            &CheckMenuItem::with_id(id, label, enabled, value == current, None),
+        );
     }
     add_to(&menu, &PredefinedMenuItem::separator());
-    for (action, label) in [("decrease", "Decrease by 1%"), ("increase", "Increase by 1%")] {
+    for (action, label) in [
+        ("decrease", "Decrease by 1%"),
+        ("increase", "Increase by 1%"),
+    ] {
         let enabled = color.choose(thresholds, action).is_some();
-        add_to(&menu, &MenuItem::with_id(format!("{prefix}{action}"), label, enabled, None));
+        add_to(
+            &menu,
+            &MenuItem::with_id(format!("{prefix}{action}"), label, enabled, None),
+        );
     }
     menu
 }
@@ -335,10 +390,16 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
     if !model.keyboards.is_empty() {
         let keyboards = Submenu::new("Keyboard", true);
         let unpinned = model.keyboards.iter().all(|choice| !choice.pinned);
-        add_to(&keyboards, &CheckMenuItem::with_id(MOST_RECENT, "Most recently active", true, unpinned, None));
+        add_to(
+            &keyboards,
+            &CheckMenuItem::with_id(MOST_RECENT, "Most recently active", true, unpinned, None),
+        );
         for choice in &model.keyboards {
             let id = format!("{KEYBOARD}{}", choice.id);
-            add_to(&keyboards, &CheckMenuItem::with_id(id, &choice.name, true, choice.pinned, None));
+            add_to(
+                &keyboards,
+                &CheckMenuItem::with_id(id, &choice.name, true, choice.pinned, None),
+            );
         }
         add(&menu, &keyboards);
     }
@@ -348,23 +409,56 @@ fn build_menu(model: &model::Menu, start_at_login: Option<bool>) -> Menu {
             for &(left, right) in &keyboard.layouts {
                 let id = format!("{SIDES}{left}:{right}:{}", keyboard.id);
                 let label = format!("Left: {}, right: {}", half_name(left), half_name(right));
-                add_to(&claws, &CheckMenuItem::with_id(id, label, true, keyboard.sides == (left, right), None));
+                add_to(
+                    &claws,
+                    &CheckMenuItem::with_id(id, label, true, keyboard.sides == (left, right), None),
+                );
             }
             add(&menu, &claws);
         }
         let id = format!("{CORRECTION}{}", keyboard.id);
-        add(&menu, &CheckMenuItem::with_id(id, "Correct for the LiPo curve", true, keyboard.correction, None));
+        add(
+            &menu,
+            &CheckMenuItem::with_id(
+                id,
+                "Correct for the LiPo curve",
+                true,
+                keyboard.correction,
+                None,
+            ),
+        );
     }
     let colors = Submenu::new("Battery colors", true);
-    add_to(&colors, &threshold_menu(BatteryThreshold::Warning, model.thresholds));
-    add_to(&colors, &threshold_menu(BatteryThreshold::Critical, model.thresholds));
+    add_to(
+        &colors,
+        &threshold_menu(BatteryThreshold::Warning, model.thresholds),
+    );
+    add_to(
+        &colors,
+        &threshold_menu(BatteryThreshold::Critical, model.thresholds),
+    );
     add(&menu, &colors);
-    add(&menu, &CheckMenuItem::with_id(SHOW_LAYER, "Show the layer on the icon", true, model.show_layer, None));
+    add(
+        &menu,
+        &CheckMenuItem::with_id(
+            SHOW_LAYER,
+            "Show the layer on the icon",
+            true,
+            model.show_layer,
+            None,
+        ),
+    );
     if model.setup_hint {
-        add(&menu, &MenuItem::with_id(GUIDE, "Other half missing? Firmware setup…", true, None));
+        add(
+            &menu,
+            &MenuItem::with_id(GUIDE, "Other half missing? Firmware setup…", true, None),
+        );
     }
     if let Some(enabled) = start_at_login {
-        add(&menu, &CheckMenuItem::with_id(START_AT_LOGIN, "Start at login", true, enabled, None));
+        add(
+            &menu,
+            &CheckMenuItem::with_id(START_AT_LOGIN, "Start at login", true, enabled, None),
+        );
     }
     add(&menu, &PredefinedMenuItem::separator());
     add(&menu, &MenuItem::with_id(QUIT, "Quit blueclaw", true, None));
@@ -377,19 +471,28 @@ fn keyboard_command(id: &str) -> Option<Command> {
         return Some(Command::Pin(Some(keyboard.to_owned())));
     }
     if let Some(keyboard) = id.strip_prefix(CORRECTION) {
-        return Some(Command::ToggleCorrection { id: keyboard.to_owned() });
+        return Some(Command::ToggleCorrection {
+            id: keyboard.to_owned(),
+        });
     }
     let mut fields = id.strip_prefix(SIDES)?.splitn(3, ':');
     let left = fields.next()?.parse().ok()?;
     let right = fields.next()?.parse().ok()?;
-    Some(Command::SetSides { id: fields.next()?.to_owned(), left, right })
+    Some(Command::SetSides {
+        id: fields.next()?.to_owned(),
+        left,
+        right,
+    })
 }
 
 fn threshold_command(id: &str, thresholds: Thresholds) -> Option<Command> {
     let (color, choice) = if let Some(choice) = id.strip_prefix(WARNING_THRESHOLD) {
         (BatteryThreshold::Warning, choice)
     } else {
-        (BatteryThreshold::Critical, id.strip_prefix(CRITICAL_THRESHOLD)?)
+        (
+            BatteryThreshold::Critical,
+            id.strip_prefix(CRITICAL_THRESHOLD)?,
+        )
     };
     color.choose(thresholds, choice).map(Command::SetThresholds)
 }
@@ -441,8 +544,14 @@ impl App {
             }
         }
         // The login item can be changed outside the app, in the OS settings.
-        let start_at_login = self.login.as_ref().and_then(|login| login.is_enabled().ok());
-        if rebuild_menu || self.menu.as_ref() != Some(&view.menu) || self.start_at_login != start_at_login {
+        let start_at_login = self
+            .login
+            .as_ref()
+            .and_then(|login| login.is_enabled().ok());
+        if rebuild_menu
+            || self.menu.as_ref() != Some(&view.menu)
+            || self.start_at_login != start_at_login
+        {
             tray.set_menu(Some(Box::new(build_menu(&view.menu, start_at_login))));
             self.menu = Some(view.menu);
             self.start_at_login = start_at_login;
@@ -455,7 +564,11 @@ impl App {
         let (Some(login), Some(marked)) = (&self.login, self.start_at_login) else {
             return;
         };
-        let toggled = if marked { login.disable() } else { login.enable() };
+        let toggled = if marked {
+            login.disable()
+        } else {
+            login.enable()
+        };
         if let Err(error) = toggled {
             eprintln!("blueclaw: cannot change the login item: {error}");
         }
@@ -468,7 +581,9 @@ impl App {
             START_AT_LOGIN => return self.toggle_start_at_login(),
             SHOW_LAYER => Command::ToggleShowLayer,
             MOST_RECENT => Command::Pin(None),
-            _ => match keyboard_command(id).or_else(|| threshold_command(id, self.menu.as_ref()?.thresholds)) {
+            _ => match keyboard_command(id)
+                .or_else(|| threshold_command(id, self.menu.as_ref()?.thresholds))
+            {
                 Some(command) => command,
                 None => return,
             },
@@ -485,7 +600,10 @@ impl ApplicationHandler<UserEvent> for App {
             // The tray icon can only be created once the event loop runs.
             StartCause::Init => {
                 let icon = (icon::Icon::Offline, icon_size());
-                match TrayIconBuilder::new().with_icon(tray_image(&icon.0, icon.1)).build() {
+                match TrayIconBuilder::new()
+                    .with_icon(tray_image(&icon.0, icon.1))
+                    .build()
+                {
                     Ok(tray) => {
                         self.tray = Some(tray);
                         // The refresh below need not draw it again.
@@ -521,11 +639,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _window: WindowId, _event: WindowEvent) {}
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _window: WindowId,
+        _event: WindowEvent,
+    ) {
+    }
 }
 
 fn tray() -> Result<(), Box<dyn std::error::Error>> {
-    let (config_path, history_path) = config::paths().ok_or("the OS reports no per-user data directory")?;
+    let (config_path, history_path) =
+        config::paths().ok_or("the OS reports no per-user data directory")?;
     let (config, writable) = Config::load_for_editing(&config_path, unix_now());
     let history = History::load(history_path)?;
 
@@ -557,8 +682,15 @@ fn tray() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let model = Model::new(config, writable.then_some(config_path), history);
-    let mut app =
-        App { model, tray: None, icon: None, tooltip: None, menu: None, login: login_item(), start_at_login: None };
+    let mut app = App {
+        model,
+        tray: None,
+        icon: None,
+        tooltip: None,
+        menu: None,
+        login: login_item(),
+        start_at_login: None,
+    };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -583,7 +715,10 @@ fn main() -> ExitCode {
     let result = match args.next().as_deref() {
         None => tray().map_err(|error| error.to_string()),
         Some("probe") => {
-            let seconds = args.next().and_then(|seconds| seconds.parse().ok()).unwrap_or(10);
+            let seconds = args
+                .next()
+                .and_then(|seconds| seconds.parse().ok())
+                .unwrap_or(10);
             probe(seconds).map_err(|error| error.to_string())
         }
         Some(_) => Err("usage: blueclaw [probe [seconds]]".into()),
@@ -607,13 +742,22 @@ mod tests {
         let keyboard = "BluetoothLE#BluetoothLE00:1a:7d:da:71:13-dd:d6:8c:fd:f9:fa";
         assert_eq!(
             keyboard_command(&format!("{SIDES}peripheral0:central:{keyboard}")),
-            Some(Command::SetSides { id: keyboard.into(), left: Source::Peripheral(0), right: Source::Central })
+            Some(Command::SetSides {
+                id: keyboard.into(),
+                left: Source::Peripheral(0),
+                right: Source::Central
+            })
         );
         assert_eq!(
             keyboard_command(&format!("{CORRECTION}{keyboard}")),
-            Some(Command::ToggleCorrection { id: keyboard.into() })
+            Some(Command::ToggleCorrection {
+                id: keyboard.into()
+            })
         );
-        assert_eq!(keyboard_command(&format!("{KEYBOARD}{keyboard}")), Some(Command::Pin(Some(keyboard.into()))));
+        assert_eq!(
+            keyboard_command(&format!("{KEYBOARD}{keyboard}")),
+            Some(Command::Pin(Some(keyboard.into())))
+        );
         assert_eq!(keyboard_command("sides:left:right:kbd"), None);
         assert_eq!(keyboard_command("sides:central"), None);
         assert_eq!(keyboard_command(QUIT), None);
@@ -630,7 +774,9 @@ mod tests {
         ] {
             assert_eq!(
                 threshold_command(id, thresholds),
-                Some(Command::SetThresholds(Thresholds::new(warning, critical).unwrap()))
+                Some(Command::SetThresholds(
+                    Thresholds::new(warning, critical).unwrap()
+                ))
             );
         }
     }
@@ -651,7 +797,13 @@ mod tests {
             assert_eq!(threshold_command(id, adjacent), None);
         }
         let extremes = Thresholds::new(100, 0).unwrap();
-        assert_eq!(threshold_command("warning-threshold:increase", extremes), None);
-        assert_eq!(threshold_command("critical-threshold:decrease", extremes), None);
+        assert_eq!(
+            threshold_command("warning-threshold:increase", extremes),
+            None
+        );
+        assert_eq!(
+            threshold_command("critical-threshold:decrease", extremes),
+            None
+        );
     }
 }

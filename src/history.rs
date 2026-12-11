@@ -47,13 +47,23 @@ impl History {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let whole_lines = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |newline| newline + 1);
+        let whole_lines = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |newline| newline + 1);
         let mut samples = Samples::new();
-        for (device, source, sample) in String::from_utf8_lossy(&bytes[..whole_lines]).lines().filter_map(parse) {
+        for (device, source, sample) in String::from_utf8_lossy(&bytes[..whole_lines])
+            .lines()
+            .filter_map(parse)
+        {
             push(&mut samples, device, source, sample);
         }
         let cut_at = (whole_lines < bytes.len()).then_some(whole_lines as u64);
-        Ok(Self { path, samples, cut_at })
+        Ok(Self {
+            path,
+            samples,
+            cut_at,
+        })
     }
 
     /// Readings of one half, oldest first.
@@ -67,17 +77,27 @@ impl History {
     /// Logs `sample` unless it repeats the half's last reading. Returns
     /// whether it was logged.
     pub fn record(&mut self, device: &str, source: Source, sample: Sample) -> io::Result<bool> {
-        if self.samples(device, source).last().is_some_and(|last| last.raw == sample.raw) {
+        if self
+            .samples(device, source)
+            .last()
+            .is_some_and(|last| last.raw == sample.raw)
+        {
             return Ok(false);
         }
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
         if let Some(whole_lines) = self.cut_at {
-            OpenOptions::new().write(true).open(&self.path)?.set_len(whole_lines)?;
+            OpenOptions::new()
+                .write(true)
+                .open(&self.path)?
+                .set_len(whole_lines)?;
             self.cut_at = None;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         writeln!(file, "{}\t{device}\t{source}\t{}", sample.at, sample.raw)?;
         push(&mut self.samples, device, source, sample);
         Ok(true)
@@ -89,7 +109,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("blueclaw-history-{}-{name}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("blueclaw-history-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         directory.join("nested").join("history.tsv")
     }
@@ -98,18 +119,40 @@ mod tests {
     fn readings_survive_a_restart_per_half() {
         let path = scratch("restart");
         let mut history = History::load(path.clone()).unwrap();
-        assert!(history.record("kbd", Source::Central, Sample { at: 10, raw: 80 }).unwrap());
-        assert!(history.record("kbd", Source::Peripheral(0), Sample { at: 11, raw: 60 }).unwrap());
-        assert!(history.record("kbd", Source::Central, Sample { at: 20, raw: 79 }).unwrap());
-        assert!(history.record("other", Source::Central, Sample { at: 21, raw: 5 }).unwrap());
+        assert!(
+            history
+                .record("kbd", Source::Central, Sample { at: 10, raw: 80 })
+                .unwrap()
+        );
+        assert!(
+            history
+                .record("kbd", Source::Peripheral(0), Sample { at: 11, raw: 60 })
+                .unwrap()
+        );
+        assert!(
+            history
+                .record("kbd", Source::Central, Sample { at: 20, raw: 79 })
+                .unwrap()
+        );
+        assert!(
+            history
+                .record("other", Source::Central, Sample { at: 21, raw: 5 })
+                .unwrap()
+        );
 
         let reloaded = History::load(path).unwrap();
         assert_eq!(
             reloaded.samples("kbd", Source::Central),
             [Sample { at: 10, raw: 80 }, Sample { at: 20, raw: 79 }]
         );
-        assert_eq!(reloaded.samples("kbd", Source::Peripheral(0)), [Sample { at: 11, raw: 60 }]);
-        assert_eq!(reloaded.samples("other", Source::Central), [Sample { at: 21, raw: 5 }]);
+        assert_eq!(
+            reloaded.samples("kbd", Source::Peripheral(0)),
+            [Sample { at: 11, raw: 60 }]
+        );
+        assert_eq!(
+            reloaded.samples("other", Source::Central),
+            [Sample { at: 21, raw: 5 }]
+        );
         assert!(reloaded.samples("kbd", Source::Peripheral(1)).is_empty());
     }
 
@@ -117,9 +160,21 @@ mod tests {
     fn an_unchanged_reading_is_not_logged_again() {
         let path = scratch("repeat");
         let mut history = History::load(path.clone()).unwrap();
-        assert!(history.record("kbd", Source::Central, Sample { at: 1, raw: 50 }).unwrap());
-        assert!(!history.record("kbd", Source::Central, Sample { at: 2, raw: 50 }).unwrap());
-        assert!(history.record("kbd", Source::Central, Sample { at: 3, raw: 49 }).unwrap());
+        assert!(
+            history
+                .record("kbd", Source::Central, Sample { at: 1, raw: 50 })
+                .unwrap()
+        );
+        assert!(
+            !history
+                .record("kbd", Source::Central, Sample { at: 2, raw: 50 })
+                .unwrap()
+        );
+        assert!(
+            history
+                .record("kbd", Source::Central, Sample { at: 3, raw: 49 })
+                .unwrap()
+        );
         assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
     }
 
@@ -127,7 +182,9 @@ mod tests {
     fn damaged_lines_are_skipped() {
         let path = scratch("damaged");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut log = b"5\tkbd\tcentral\t70\ngarbage\n6\tkbd\tleft\t60\n7\tkbd\tcentral\t69\textra\n".to_vec();
+        let mut log =
+            b"5\tkbd\tcentral\t70\ngarbage\n6\tkbd\tleft\t60\n7\tkbd\tcentral\t69\textra\n"
+                .to_vec();
         // Not UTF-8, and a percentage no keyboard can report.
         log.extend_from_slice(b"\xff\xfe\n9\tkbd\tcentral\t254\n8\tkbd\tcentral\t6\n");
         fs::write(&path, log).unwrap();
@@ -145,14 +202,29 @@ mod tests {
         // The last write was `6<tab>kbd<tab>central<tab>60` and lost its end.
         fs::write(&path, "5\tkbd\tcentral\t70\n6\tkbd\tcentral\t6").unwrap();
         let mut history = History::load(path.clone()).unwrap();
-        assert_eq!(history.samples("kbd", Source::Central), [Sample { at: 5, raw: 70 }]);
-        assert!(history.record("kbd", Source::Central, Sample { at: 7, raw: 69 }).unwrap());
-        assert!(history.record("kbd", Source::Central, Sample { at: 8, raw: 68 }).unwrap());
+        assert_eq!(
+            history.samples("kbd", Source::Central),
+            [Sample { at: 5, raw: 70 }]
+        );
+        assert!(
+            history
+                .record("kbd", Source::Central, Sample { at: 7, raw: 69 })
+                .unwrap()
+        );
+        assert!(
+            history
+                .record("kbd", Source::Central, Sample { at: 8, raw: 68 })
+                .unwrap()
+        );
 
         let reloaded = History::load(path).unwrap();
         assert_eq!(
             reloaded.samples("kbd", Source::Central),
-            [Sample { at: 5, raw: 70 }, Sample { at: 7, raw: 69 }, Sample { at: 8, raw: 68 }]
+            [
+                Sample { at: 5, raw: 70 },
+                Sample { at: 7, raw: 69 },
+                Sample { at: 8, raw: 68 }
+            ]
         );
     }
 }

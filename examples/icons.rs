@@ -22,7 +22,12 @@ const BACKGROUNDS: [[u8; 3]; 2] = [[236, 236, 236], [38, 38, 40]];
 
 fn states() -> [Icon; 14] {
     let thresholds = Thresholds::default();
-    let battery = |left, right, layer| Icon::Battery { left, right, thresholds, layer };
+    let battery = |left, right, layer| Icon::Battery {
+        left,
+        right,
+        thresholds,
+        layer,
+    };
     [
         Icon::Offline,
         battery(None, None, None),
@@ -67,16 +72,24 @@ fn sheet(path: &str) {
                         let inside = (margin_x..margin_x + shown_width).contains(&x)
                             && (margin_y..margin_y + shown_height).contains(&y);
                         let source = if inside {
-                            let index = (((y - margin_y) / zoom * icon_width + (x - margin_x) / zoom) * 4) as usize;
-                            [pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]]
+                            let index = (((y - margin_y) / zoom * icon_width
+                                + (x - margin_x) / zoom)
+                                * 4) as usize;
+                            [
+                                pixels[index],
+                                pixels[index + 1],
+                                pixels[index + 2],
+                                pixels[index + 3],
+                            ]
                         } else {
                             [0; 4]
                         };
                         let alpha = u32::from(source[3]);
                         let target = (((cell_y + y) * width + cell_x + x) * 4) as usize;
                         for channel in 0..3 {
-                            let blended =
-                                (u32::from(source[channel]) * alpha + u32::from(background[channel]) * (255 - alpha)) / 255;
+                            let blended = (u32::from(source[channel]) * alpha
+                                + u32::from(background[channel]) * (255 - alpha))
+                                / 255;
                             sheet[target + channel] = blended as u8;
                         }
                         sheet[target + 3] = 255;
@@ -123,14 +136,24 @@ fn app_icon(path: &str, size: u32) {
         limbs.line_to(GRID - to_x, to_y);
     }
     let limbs = limbs.finish().expect("the limbs have segments");
-    let round = Stroke { width: 1.8, line_cap: LineCap::Round, ..Stroke::default() };
+    let round = Stroke {
+        width: 1.8,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
     crab.stroke_path(&limbs, &blue, &round, scale, None);
 
     let mut body = PathBuilder::new();
     body.push_oval(Rect::from_ltrb(7.5, 16.5, 24.5, 28.5).expect("the shell has an area"));
     body.push_circle(13.0, 15.0, 1.5);
     body.push_circle(19.0, 15.0, 1.5);
-    crab.fill_path(&body.finish().expect("the body has shapes"), &blue, FillRule::Winding, scale, None);
+    crab.fill_path(
+        &body.finish().expect("the body has shapes"),
+        &blue,
+        FillRule::Winding,
+        scale,
+        None,
+    );
 
     for mirrored in [false, true] {
         let across = |x: f32| if mirrored { GRID - x } else { x };
@@ -139,11 +162,21 @@ fn app_icon(path: &str, size: u32) {
         // Around the disc from one lip of the mouth to the other, the long way.
         for step in 0..=40_u8 {
             let turn = f32::from(step) / 40.0;
-            let angle = (CLAW_MOUTH.1 + turn * (360.0 - (CLAW_MOUTH.1 - CLAW_MOUTH.0))).to_radians();
-            claw.line_to(across(CLAW_CENTRE.0 + CLAW_RADIUS * angle.cos()), CLAW_CENTRE.1 - CLAW_RADIUS * angle.sin());
+            let angle =
+                (CLAW_MOUTH.1 + turn * (360.0 - (CLAW_MOUTH.1 - CLAW_MOUTH.0))).to_radians();
+            claw.line_to(
+                across(CLAW_CENTRE.0 + CLAW_RADIUS * angle.cos()),
+                CLAW_CENTRE.1 - CLAW_RADIUS * angle.sin(),
+            );
         }
         claw.close();
-        crab.fill_path(&claw.finish().expect("the claw has points"), &blue, FillRule::Winding, scale, None);
+        crab.fill_path(
+            &claw.finish().expect("the claw has points"),
+            &blue,
+            FillRule::Winding,
+            scale,
+            None,
+        );
     }
 
     crab.save_png(path).expect("the icon can be written");
@@ -154,7 +187,9 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["sheet", path] => sheet(path),
-        ["app", path, size] => app_icon(path, size.parse().expect("the size is a number of pixels")),
+        ["app", path, size] => {
+            app_icon(path, size.parse().expect("the size is a number of pixels"))
+        }
         _ => panic!("usage: icons sheet <png> | icons app <png> <size>"),
     }
 }

@@ -32,7 +32,10 @@ impl Thresholds {
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Self { warning: 20, critical: 10 }
+        Self {
+            warning: 20,
+            critical: 10,
+        }
     }
 }
 
@@ -42,7 +45,10 @@ impl<'de> Deserialize<'de> for Thresholds {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Settings {
-            Percentages { warning: Option<i64>, critical: Option<i64> },
+            Percentages {
+                warning: Option<i64>,
+                critical: Option<i64>,
+            },
             Invalid(serde::de::IgnoredAny),
         }
 
@@ -75,7 +81,12 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { pinned: None, show_layer: true, thresholds: Thresholds::default(), keyboards: BTreeMap::new() }
+        Self {
+            pinned: None,
+            show_layer: true,
+            thresholds: Thresholds::default(),
+            keyboards: BTreeMap::new(),
+        }
     }
 }
 
@@ -97,7 +108,12 @@ impl Default for Keyboard {
     /// ZMK's usual split: the left half is the central one and relays the
     /// right half.
     fn default() -> Self {
-        Self { left: Source::Central, right: Source::Peripheral(0), correction: true, cutoff_mv: DEFAULT_CUTOFF_MV }
+        Self {
+            left: Source::Central,
+            right: Source::Peripheral(0),
+            correction: true,
+            cutoff_mv: DEFAULT_CUTOFF_MV,
+        }
     }
 }
 
@@ -106,7 +122,8 @@ impl Config {
     /// defaults.
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Ok(text) => Self::parse(&text)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
@@ -145,7 +162,9 @@ impl Config {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
         for keyboard in config.keyboards.values_mut() {
-            keyboard.cutoff_mv = keyboard.cutoff_mv.clamp(*CUTOFF_RANGE_MV.start(), *CUTOFF_RANGE_MV.end());
+            keyboard.cutoff_mv = keyboard
+                .cutoff_mv
+                .clamp(*CUTOFF_RANGE_MV.start(), *CUTOFF_RANGE_MV.end());
         }
         Ok(config)
     }
@@ -178,20 +197,30 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("blueclaw-config-{}-{name}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("blueclaw-config-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         directory.join("config.toml")
     }
 
     #[test]
     fn a_partial_file_keeps_defaults_for_the_rest() {
-        let config = Config::parse("[keyboards.abc]\nleft = \"peripheral0\"\nright = \"central\"\n").unwrap();
+        let config =
+            Config::parse("[keyboards.abc]\nleft = \"peripheral0\"\nright = \"central\"\n")
+                .unwrap();
         assert!(config.show_layer);
         assert_eq!(config.pinned, None);
-        assert_eq!((config.thresholds.warning(), config.thresholds.critical()), (20, 10));
+        assert_eq!(
+            (config.thresholds.warning(), config.thresholds.critical()),
+            (20, 10)
+        );
         assert_eq!(
             config.keyboard("abc"),
-            Keyboard { left: Source::Peripheral(0), right: Source::Central, ..Keyboard::default() }
+            Keyboard {
+                left: Source::Peripheral(0),
+                right: Source::Central,
+                ..Keyboard::default()
+            }
         );
         assert_eq!(config.keyboard("unknown"), Keyboard::default());
         assert!(Config::parse("[keyboards.abc]\nleft = \"left\"\n").is_err());
@@ -199,9 +228,13 @@ mod tests {
 
     #[test]
     fn a_partial_threshold_table_uses_the_other_default() {
-        let warning = Config::parse("[thresholds]\nwarning = 27\n").unwrap().thresholds;
+        let warning = Config::parse("[thresholds]\nwarning = 27\n")
+            .unwrap()
+            .thresholds;
         assert_eq!((warning.warning(), warning.critical()), (27, 10));
-        let critical = Config::parse("[thresholds]\ncritical = 0\n").unwrap().thresholds;
+        let critical = Config::parse("[thresholds]\ncritical = 0\n")
+            .unwrap()
+            .thresholds;
         assert_eq!((critical.warning(), critical.critical()), (20, 0));
     }
 
@@ -234,7 +267,9 @@ mod tests {
 
     #[test]
     fn cutoff_outside_the_curve_is_pulled_in() {
-        let config = Config::parse("[keyboards.a]\ncutoff_mv = 4500\n[keyboards.b]\ncutoff_mv = 100\n").unwrap();
+        let config =
+            Config::parse("[keyboards.a]\ncutoff_mv = 4500\n[keyboards.b]\ncutoff_mv = 100\n")
+                .unwrap();
         assert_eq!(config.keyboard("a").cutoff_mv, *CUTOFF_RANGE_MV.end());
         assert_eq!(config.keyboard("b").cutoff_mv, *CUTOFF_RANGE_MV.start());
     }
@@ -250,7 +285,12 @@ mod tests {
         };
         config.keyboards.insert(
             "DD:D6".into(),
-            Keyboard { left: Source::Peripheral(1), right: Source::Peripheral(0), correction: false, cutoff_mv: 3500 },
+            Keyboard {
+                left: Source::Peripheral(1),
+                right: Source::Peripheral(0),
+                correction: false,
+                cutoff_mv: 3500,
+            },
         );
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
@@ -260,7 +300,10 @@ mod tests {
     fn a_missing_file_is_defaults() {
         let path = scratch("missing");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
-        assert_eq!(Config::load_for_editing(&path, 1), (Config::default(), true));
+        assert_eq!(
+            Config::load_for_editing(&path, 1),
+            (Config::default(), true)
+        );
     }
 
     #[test]
@@ -268,18 +311,30 @@ mod tests {
         let path = scratch("broken");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "pinned = [").unwrap();
-        assert_eq!(Config::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            Config::load(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
 
         let (config, writable) = Config::load_for_editing(&path, 7);
         assert_eq!((&config, writable), (&Config::default(), true));
         config.save(&path).unwrap();
-        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid-7.toml")).unwrap(), "pinned = [");
+        assert_eq!(
+            fs::read_to_string(path.with_file_name("config.invalid-7.toml")).unwrap(),
+            "pinned = ["
+        );
 
         // A second broken file does not replace the first one kept.
         fs::write(&path, "pinned = {").unwrap();
         assert!(Config::load_for_editing(&path, 8).1);
-        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid-7.toml")).unwrap(), "pinned = [");
-        assert_eq!(fs::read_to_string(path.with_file_name("config.invalid-8.toml")).unwrap(), "pinned = {");
+        assert_eq!(
+            fs::read_to_string(path.with_file_name("config.invalid-7.toml")).unwrap(),
+            "pinned = ["
+        );
+        assert_eq!(
+            fs::read_to_string(path.with_file_name("config.invalid-8.toml")).unwrap(),
+            "pinned = {"
+        );
     }
 
     #[test]
@@ -288,8 +343,15 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "pinned = [").unwrap();
         // The name it would be kept under is taken by a directory with something in it.
-        fs::create_dir_all(path.with_file_name("config.invalid-7.toml").join("occupied")).unwrap();
-        assert_eq!(Config::load_for_editing(&path, 7), (Config::default(), false));
+        fs::create_dir_all(
+            path.with_file_name("config.invalid-7.toml")
+                .join("occupied"),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load_for_editing(&path, 7),
+            (Config::default(), false)
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "pinned = [");
     }
 }

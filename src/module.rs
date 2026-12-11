@@ -18,7 +18,9 @@ pub enum Output {
     None,
     Usb,
     /// To the host bonded on this BLE profile.
-    Ble { profile: u8 },
+    Ble {
+        profile: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +45,11 @@ impl State {
             2 => Output::Ble { profile },
             _ => return None,
         };
-        Some(Self { output, profile, layer })
+        Some(Self {
+            output,
+            profile,
+            layer,
+        })
     }
 }
 
@@ -89,15 +95,27 @@ mod tests {
     fn state_bytes_decode_in_firmware_order() {
         assert_eq!(
             State::decode(&[1, 2, 3, 4]),
-            Some(State { output: Output::Ble { profile: 3 }, profile: 3, layer: 4 })
+            Some(State {
+                output: Output::Ble { profile: 3 },
+                profile: 3,
+                layer: 4
+            })
         );
         assert_eq!(
             State::decode(&[1, 1, 0, 2]),
-            Some(State { output: Output::Usb, profile: 0, layer: 2 })
+            Some(State {
+                output: Output::Usb,
+                profile: 0,
+                layer: 2
+            })
         );
         assert_eq!(
             State::decode(&[1, 0, 1, 0]),
-            Some(State { output: Output::None, profile: 1, layer: 0 })
+            Some(State {
+                output: Output::None,
+                profile: 1,
+                layer: 0
+            })
         );
     }
 

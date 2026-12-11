@@ -15,13 +15,22 @@ pub(super) struct Edges {
 fn band(path: &Path, width: f32) -> Path {
     // Expand once in artwork coordinates. A subpixel line drawn as a hairline
     // can snap differently on the mirrored claw, hiding a low-charge colour.
-    let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-    path.stroke(&stroke, 4.0).expect("an authored stroke has an area")
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    path.stroke(&stroke, 4.0)
+        .expect("an authored stroke has an area")
 }
 
 impl Edges {
     fn new(path: &Path, (keyline, rim): (f32, f32)) -> Self {
-        Self { keyline: band(path, keyline), rim: band(path, rim) }
+        Self {
+            keyline: band(path, keyline),
+            rim: band(path, rim),
+        }
     }
 }
 
@@ -38,22 +47,44 @@ pub(super) struct Artwork {
 }
 
 impl Artwork {
-    fn new(outline: Path, hinge: Option<Path>, widths: (f32, f32), full_widths: Option<(f32, f32)>) -> Self {
-        let bounds = outline.compute_tight_bounds().expect("an authored pincer has an area");
+    fn new(
+        outline: Path,
+        hinge: Option<Path>,
+        widths: (f32, f32),
+        full_widths: Option<(f32, f32)>,
+    ) -> Self {
+        let bounds = outline
+            .compute_tight_bounds()
+            .expect("an authored pincer has an area");
         let edges = Edges::new(&outline, widths);
         let full_edges = full_widths.map(|w| Edges::new(&outline, w));
-        Self { outline, bounds, hinge, edges, full_edges }
+        Self {
+            outline,
+            bounds,
+            hinge,
+            edges,
+            full_edges,
+        }
     }
 
     pub(super) fn edges(&self, full: bool) -> &Edges {
-        if full { self.full_edges.as_ref().unwrap_or(&self.edges) } else { &self.edges }
+        if full {
+            self.full_edges.as_ref().unwrap_or(&self.edges)
+        } else {
+            &self.edges
+        }
     }
 }
 
 /// The macOS master, on its 58x36 canvas.
 pub(super) fn macos() -> &'static Artwork {
     static ARTWORK: LazyLock<Artwork> = LazyLock::new(|| {
-        Artwork::new(path(&[MACOS_OUTLINE]), Some(band(&path(&[MACOS_HINGE]), 1.269)), (2.864, 1.331), None)
+        Artwork::new(
+            path(&[MACOS_OUTLINE]),
+            Some(band(&path(&[MACOS_HINGE]), 1.269)),
+            (2.864, 1.331),
+            None,
+        )
     });
     &ARTWORK
 }
@@ -65,16 +96,30 @@ pub(super) fn macos() -> &'static Artwork {
 pub(super) fn windows(size: u32) -> (&'static Artwork, f32) {
     static SMALL: LazyLock<Artwork> = LazyLock::new(|| windows_art(false));
     static LARGE: LazyLock<Artwork> = LazyLock::new(|| windows_art(true));
-    if size < 24 { (&SMALL, 7.0) } else { (&LARGE, 7.35) }
+    if size < 24 {
+        (&SMALL, 7.0)
+    } else {
+        (&LARGE, 7.35)
+    }
 }
 
 fn windows_art(detailed: bool) -> Artwork {
     let (shoulder, tooth, hinge) = if detailed {
-        (WINDOWS_LARGE_SPUR, WINDOWS_LARGE_TOOTH, Some(band(&path(&[WINDOWS_LARGE_HINGE]), 0.34)))
+        (
+            WINDOWS_LARGE_SPUR,
+            WINDOWS_LARGE_TOOTH,
+            Some(band(&path(&[WINDOWS_LARGE_HINGE]), 0.34)),
+        )
     } else {
         (WINDOWS_SMALL_SHOULDER, WINDOWS_SMALL_NOTCH, None)
     };
-    let outline = path(&[WINDOWS_WRIST, shoulder, WINDOWS_UPPER_JAW, tooth, WINDOWS_LOWER_JAW]);
+    let outline = path(&[
+        WINDOWS_WRIST,
+        shoulder,
+        WINDOWS_UPPER_JAW,
+        tooth,
+        WINDOWS_LOWER_JAW,
+    ]);
     Artwork::new(outline, hinge, (1.25, 0.64), Some((0.98, 0.34)))
 }
 

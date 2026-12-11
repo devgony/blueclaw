@@ -40,20 +40,41 @@ pub enum Event {
     /// Bluetooth can be used.
     Available,
     /// Bluetooth is off, or the app may not use it.
-    Unavailable { reason: String },
-    Connected { id: String, name: String },
-    Disconnected { id: String },
+    Unavailable {
+        reason: String,
+    },
+    Connected {
+        id: String,
+        name: String,
+    },
+    Disconnected {
+        id: String,
+    },
     /// A half's battery percentage as ZMK reports it. `live` tells a
     /// notification from the reading taken on connecting.
-    Level { id: String, source: Source, raw: u8, live: bool },
+    Level {
+        id: String,
+        source: Source,
+        raw: u8,
+        live: bool,
+    },
     /// From the firmware module. `None` for a format this build does not
     /// know.
-    Module { id: String, state: Option<module::State>, live: bool },
+    Module {
+        id: String,
+        state: Option<module::State>,
+        live: bool,
+    },
     /// From the firmware module: the profile this host is bonded on.
-    HostProfile { id: String, profile: Option<u8> },
+    HostProfile {
+        id: String,
+        profile: Option<u8>,
+    },
     /// The keyboard notified a value it had already sent: nothing changed,
     /// but it is in use.
-    Heard { id: String },
+    Heard {
+        id: String,
+    },
 }
 
 type Sink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -85,7 +106,10 @@ impl Gatt {
     /// An error when the manufacturer is the only way to tell and it could
     /// not be read: the device is neither accepted nor written off.
     fn is_zmk(&self) -> Result<bool> {
-        let relays_a_half = self.batteries.iter().any(|battery| battery.source != Source::Central);
+        let relays_a_half = self
+            .batteries
+            .iter()
+            .any(|battery| battery.source != Source::Central);
         let has_module = self.state.is_some();
         match &self.manufacturer {
             Ok(manufacturer) => Ok(is_zmk(manufacturer.as_deref(), relays_a_half, has_module)),
@@ -96,7 +120,9 @@ impl Gatt {
 
     /// How many characteristics `watch_all` takes a first reading of.
     fn readings(&self) -> usize {
-        self.batteries.len() + usize::from(self.state.is_some()) + usize::from(self.host_profile.is_some())
+        self.batteries.len()
+            + usize::from(self.state.is_some())
+            + usize::from(self.host_profile.is_some())
     }
 }
 
@@ -126,17 +152,29 @@ async fn source_of(characteristic: &Characteristic) -> Result<Source> {
 async fn batteries(device: &Device) -> Result<Vec<Battery>> {
     let mut found = Vec::new();
     for service in device.discover_services_with_uuid(BATTERY).await? {
-        let characteristics = match service.discover_characteristics_with_uuid(BATTERY_LEVEL).await {
+        let characteristics = match service
+            .discover_characteristics_with_uuid(BATTERY_LEVEL)
+            .await
+        {
             Ok(characteristics) => characteristics,
             Err(error) => {
-                eprintln!("blueclaw: {}: skipping a battery service: {error}", device.id());
+                eprintln!(
+                    "blueclaw: {}: skipping a battery service: {error}",
+                    device.id()
+                );
                 continue;
             }
         };
         for characteristic in characteristics {
             match source_of(&characteristic).await {
-                Ok(source) => found.push(Battery { source, characteristic }),
-                Err(error) => eprintln!("blueclaw: {}: skipping a battery level: {error}", device.id()),
+                Ok(source) => found.push(Battery {
+                    source,
+                    characteristic,
+                }),
+                Err(error) => eprintln!(
+                    "blueclaw: {}: skipping a battery level: {error}",
+                    device.id()
+                ),
             }
         }
     }
@@ -145,8 +183,16 @@ async fn batteries(device: &Device) -> Result<Vec<Battery>> {
 }
 
 async fn manufacturer(device: &Device) -> Result<Option<Vec<u8>>> {
-    for service in device.discover_services_with_uuid(DEVICE_INFORMATION).await? {
-        for characteristic in service.discover_characteristics_with_uuid(MANUFACTURER_NAME_STRING).await? {
+    for service in device
+        .discover_services_with_uuid(DEVICE_INFORMATION)
+        .await?
+    {
+        let first = service
+            .discover_characteristics_with_uuid(MANUFACTURER_NAME_STRING)
+            .await?
+            .into_iter()
+            .next();
+        if let Some(characteristic) = first {
             return Ok(Some(characteristic.read().await?));
         }
     }
@@ -155,7 +201,9 @@ async fn manufacturer(device: &Device) -> Result<Option<Vec<u8>>> {
 
 /// The firmware module's `state` and `host_profile` characteristics, if the
 /// keyboard has the module.
-async fn module_characteristics(device: &Device) -> Result<(Option<Characteristic>, Option<Characteristic>)> {
+async fn module_characteristics(
+    device: &Device,
+) -> Result<(Option<Characteristic>, Option<Characteristic>)> {
     let (mut state, mut host_profile) = (None, None);
     for service in device.discover_services_with_uuid(module::SERVICE).await? {
         for characteristic in service.discover_characteristics().await? {
@@ -173,11 +221,21 @@ async fn discover(device: &Device) -> Result<Gatt> {
     let batteries = batteries(device).await?;
     let manufacturer = manufacturer(device).await;
     // The module is an extra: failing to read it must not hide the batteries.
-    let (state, host_profile) = module_characteristics(device).await.unwrap_or_else(|error| {
-        eprintln!("blueclaw: {}: cannot read the firmware module: {error}", device.id());
-        (None, None)
-    });
-    Ok(Gatt { manufacturer, batteries, state, host_profile })
+    let (state, host_profile) = module_characteristics(device)
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "blueclaw: {}: cannot read the firmware module: {error}",
+                device.id()
+            );
+            (None, None)
+        });
+    Ok(Gatt {
+        manufacturer,
+        batteries,
+        state,
+        host_profile,
+    })
 }
 
 /// The percentage ZMK reports, or `None` for a malformed value.
@@ -267,18 +325,50 @@ fn watch(
 }
 
 /// Starts a task per characteristic of keyboard `id`.
-fn watch_all(tasks: &mut JoinSet<bool>, id: &str, gatt: Gatt, events: &mpsc::UnboundedSender<Event>) {
-    for Battery { source, characteristic } in gatt.batteries {
+fn watch_all(
+    tasks: &mut JoinSet<bool>,
+    id: &str,
+    gatt: Gatt,
+    events: &mpsc::UnboundedSender<Event>,
+) {
+    for Battery {
+        source,
+        characteristic,
+    } in gatt.batteries
+    {
         let owner = id.to_owned();
-        watch(tasks, id.to_owned(), source.to_string(), characteristic, events.clone(), move |value, live| {
-            level(value).map(|raw| Event::Level { id: owner.clone(), source, raw, live })
-        });
+        watch(
+            tasks,
+            id.to_owned(),
+            source.to_string(),
+            characteristic,
+            events.clone(),
+            move |value, live| {
+                level(value).map(|raw| Event::Level {
+                    id: owner.clone(),
+                    source,
+                    raw,
+                    live,
+                })
+            },
+        );
     }
     if let Some(characteristic) = gatt.state {
         let owner = id.to_owned();
-        watch(tasks, id.to_owned(), "module state".into(), characteristic, events.clone(), move |value, live| {
-            Some(Event::Module { id: owner.clone(), state: module::State::decode(value), live })
-        });
+        watch(
+            tasks,
+            id.to_owned(),
+            "module state".into(),
+            characteristic,
+            events.clone(),
+            move |value, live| {
+                Some(Event::Module {
+                    id: owner.clone(),
+                    state: module::State::decode(value),
+                    live,
+                })
+            },
+        );
     }
     if let Some(characteristic) = gatt.host_profile {
         let (owner, events) = (id.to_owned(), events.clone());
@@ -286,7 +376,10 @@ fn watch_all(tasks: &mut JoinSet<bool>, id: &str, gatt: Gatt, events: &mpsc::Unb
         tasks.spawn(async move {
             match characteristic.read().await {
                 Ok(value) => {
-                    let _ = events.send(Event::HostProfile { id: owner, profile: module::host_profile(&value) });
+                    let _ = events.send(Event::HostProfile {
+                        id: owner,
+                        profile: module::host_profile(&value),
+                    });
                 }
                 Err(error) => eprintln!("blueclaw: {owner}: cannot read the host profile: {error}"),
             }
@@ -316,7 +409,10 @@ async fn follow(adapter: &Adapter, device: &Device, sink: &Sink) -> Result<Sessi
 
     let id = device.id().to_string();
     let name = device.name_async().await.unwrap_or_default();
-    sink(Event::Connected { id: id.clone(), name });
+    sink(Event::Connected {
+        id: id.clone(),
+        name,
+    });
 
     let (events, mut updates) = mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
@@ -432,7 +528,9 @@ pub fn run(sink: impl Fn(Event) + Send + Sync + 'static) -> ! {
     runtime.block_on(async {
         loop {
             if let Err(error) = monitor(&sink).await {
-                sink(Event::Unavailable { reason: error.to_string() });
+                sink(Event::Unavailable {
+                    reason: error.to_string(),
+                });
             }
             tokio::time::sleep(RETRY).await;
         }
@@ -441,7 +539,12 @@ pub fn run(sink: impl Fn(Event) + Send + Sync + 'static) -> ! {
 
 /// Whether `event` is the reading a watcher takes on connecting.
 fn is_first_reading(event: &Event) -> bool {
-    matches!(event, Event::Level { live: false, .. } | Event::Module { live: false, .. } | Event::HostProfile { .. })
+    matches!(
+        event,
+        Event::Level { live: false, .. }
+            | Event::Module { live: false, .. }
+            | Event::HostProfile { .. }
+    )
 }
 
 /// Prints what every connected device with a battery exposes, then the
@@ -461,7 +564,10 @@ pub async fn probe(watch: Duration) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut awaited = 0;
     for device in &devices {
-        let name = device.name_async().await.unwrap_or_else(|_| "(unnamed)".into());
+        let name = device
+            .name_async()
+            .await
+            .unwrap_or_else(|_| "(unnamed)".into());
         println!("{name}  [{}]", device.id());
         adapter.connect_device(device).await?;
 
@@ -470,7 +576,10 @@ pub async fn probe(watch: Duration) -> Result<()> {
         }
         let gatt = discover(device).await?;
         match &gatt.manufacturer {
-            Ok(manufacturer) => println!("  manufacturer: {:?}", manufacturer.as_deref().map(String::from_utf8_lossy)),
+            Ok(manufacturer) => println!(
+                "  manufacturer: {:?}",
+                manufacturer.as_deref().map(String::from_utf8_lossy)
+            ),
             Err(error) => println!("  manufacturer: cannot read: {error}"),
         }
         for battery in &gatt.batteries {

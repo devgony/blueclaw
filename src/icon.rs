@@ -70,7 +70,13 @@ fn draw_claw(
 ) {
     let full = percent == Some(100);
     let edges = art.edges(full);
-    pixmap.fill_path(&edges.keyline, &paint(KEYLINE, 255), FillRule::Winding, transform, None);
+    pixmap.fill_path(
+        &edges.keyline,
+        &paint(KEYLINE, 255),
+        FillRule::Winding,
+        transform,
+        None,
+    );
 
     if let Some(percent) = percent {
         let (width, height) = (pixmap.width(), pixmap.height());
@@ -81,26 +87,61 @@ fn draw_claw(
             100 => 0,
             p => {
                 let level = art.bounds.bottom() - art.bounds.height() * (f32::from(p) / 100.0);
-                (level * transform.sy + transform.ty).round().clamp(0.0, height as f32) as u32
+                (level * transform.sy + transform.ty)
+                    .round()
+                    .clamp(0.0, height as f32) as u32
             }
         };
         let split = empty as usize * width as usize * 4;
         let (top, bottom) = pixmap.data_mut().split_at_mut(split);
         // Whole-row views clip both the fill and the hinge without allocating a mask.
         if let Some(mut rows) = PixmapMut::from_bytes(top, width, empty) {
-            rows.fill_path(&art.outline, &paint(KEYLINE, EMPTY_ALPHA), FillRule::Winding, transform, None);
+            rows.fill_path(
+                &art.outline,
+                &paint(KEYLINE, EMPTY_ALPHA),
+                FillRule::Winding,
+                transform,
+                None,
+            );
         }
         if let Some(mut rows) = PixmapMut::from_bytes(bottom, width, height - empty) {
-            let local = Transform { ty: transform.ty - empty as f32, ..transform };
-            rows.fill_path(&art.outline, &paint(colour, 255), FillRule::Winding, local, None);
+            let local = Transform {
+                ty: transform.ty - empty as f32,
+                ..transform
+            };
+            rows.fill_path(
+                &art.outline,
+                &paint(colour, 255),
+                FillRule::Winding,
+                local,
+                None,
+            );
             if let Some(path) = &art.hinge {
-                rows.fill_path(path, &paint(KEYLINE, if square { 191 } else { 199 }), FillRule::Winding, local, None);
+                rows.fill_path(
+                    path,
+                    &paint(KEYLINE, if square { 191 } else { 199 }),
+                    FillRule::Winding,
+                    local,
+                    None,
+                );
             }
         }
     }
 
-    let alpha = if full || percent.is_none() { 255 } else if square { 230 } else { 204 };
-    pixmap.fill_path(&edges.rim, &paint(colour, alpha), FillRule::Winding, transform, None);
+    let alpha = if full || percent.is_none() {
+        255
+    } else if square {
+        230
+    } else {
+        204
+    };
+    pixmap.fill_path(
+        &edges.rim,
+        &paint(colour, alpha),
+        FillRule::Winding,
+        transform,
+        None,
+    );
 }
 
 enum Badge {
@@ -113,7 +154,13 @@ fn draw_badge(pixmap: &mut Pixmap, badge: Badge) {
         Badge::Layer(number) | Badge::Profile(number) => number,
     };
     let digits = [number / 100, number / 10 % 10, number % 10];
-    let first = if number >= 100 { 0 } else if number >= 10 { 1 } else { 2 };
+    let first = if number >= 100 {
+        0
+    } else if number >= 10 {
+        1
+    } else {
+        2
+    };
     let digits = &digits[first..];
     // Three columns per digit, one between digits and one on either side.
     let columns = 4 * digits.len() as u32 + 1;
@@ -144,13 +191,23 @@ fn draw_badge(pixmap: &mut Pixmap, badge: Badge) {
     };
 
     let identity = Transform::identity();
-    pixmap.fill_rect(rect(0, 0, columns, badge_rows), &paint(KEYLINE, 255), identity, None);
+    pixmap.fill_rect(
+        rect(0, 0, columns, badge_rows),
+        &paint(KEYLINE, 255),
+        identity,
+        None,
+    );
     let white = paint(WHITE, 255);
     for (digit, &number) in (0..).zip(digits) {
         for (row, bits) in (0..).zip(DIGITS[usize::from(number)]) {
             for column in 0..3 {
                 if bits & (0b100 >> column) != 0 {
-                    pixmap.fill_rect(rect(1 + digit * 4 + column, pad + row, 1, 1), &white, identity, None);
+                    pixmap.fill_rect(
+                        rect(1 + digit * 4 + column, pad + row, 1, 1),
+                        &white,
+                        identity,
+                        None,
+                    );
                 }
             }
         }
@@ -166,15 +223,28 @@ fn draw_badge(pixmap: &mut Pixmap, badge: Badge) {
 /// Panics unless the image is at least 8 pixels high and at least as wide as
 /// it is high: anything smaller or narrower leaves no room for two claws.
 pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
-    assert!(height >= 8 && width >= height, "a {width}x{height} icon has no room for two claws");
+    assert!(
+        height >= 8 && width >= height,
+        "a {width}x{height} icon has no room for two claws"
+    );
     let mut pixmap = Pixmap::new(width, height).expect("the icon has an area");
     let (charges, outline, badge) = match *icon {
         Icon::Offline => ([None; 2], GRAY, None),
         Icon::OtherProfile(index) => ([None; 2], WHITE, Some(Badge::Profile(index))),
-        Icon::Battery { left, right, thresholds, layer } => {
-            let charges = [left, right]
-                .map(|reading| reading.map(|percent| (percent, battery_colour(percent, thresholds))));
-            (charges, WHITE, layer.filter(|&number| number != 0).map(Badge::Layer))
+        Icon::Battery {
+            left,
+            right,
+            thresholds,
+            layer,
+        } => {
+            let charges = [left, right].map(|reading| {
+                reading.map(|percent| (percent, battery_colour(percent, thresholds)))
+            });
+            (
+                charges,
+                WHITE,
+                layer.filter(|&number| number != 0).map(Badge::Layer),
+            )
         }
     };
     let (art, frame_width, frame_height, slot_edge) = if width == height {
@@ -186,17 +256,31 @@ pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
     let scale = (width as f32 / frame_width).min(height as f32 / frame_height);
     let x = (width as f32 - frame_width * scale) / 2.0;
     let y = (height as f32 - frame_height * scale) / 2.0;
-    for ((sx, tx), charge) in [(scale, x), (-scale, width as f32 - x)].into_iter().zip(charges) {
+    for ((sx, tx), charge) in [(scale, x), (-scale, width as f32 - x)]
+        .into_iter()
+        .zip(charges)
+    {
         let transform = Transform::from_row(sx, 0.0, 0.0, scale, tx, y);
         let colour = charge.map_or(outline, |(_, colour)| colour);
-        draw_claw(&mut pixmap, art, transform, slot_edge.is_some(), charge.map(|(p, _)| p.min(100)), colour);
+        draw_claw(
+            &mut pixmap,
+            art,
+            transform,
+            slot_edge.is_some(),
+            charge.map(|(p, _)| p.min(100)),
+            colour,
+        );
     }
     if let Some(edge) = slot_edge {
         // The square masters reserve a clear slot between the facing tips.
         // Clip the fringe of their dark stroke before overlaying a number.
         let edge = edge * scale;
-        let gap = Rect::from_ltrb(edge, 0.0, width as f32 - edge, height as f32).expect("separate pincer slots");
-        let clear = Paint { blend_mode: BlendMode::Clear, ..Paint::default() };
+        let gap = Rect::from_ltrb(edge, 0.0, width as f32 - edge, height as f32)
+            .expect("separate pincer slots");
+        let clear = Paint {
+            blend_mode: BlendMode::Clear,
+            ..Paint::default()
+        };
         pixmap.fill_rect(gap, &clear, Transform::identity(), None);
     }
     if let Some(badge) = badge {
@@ -213,12 +297,20 @@ mod tests {
     const SIZES: [(u32, u32); 5] = [(16, 16), (20, 20), (24, 24), (32, 32), (58, 36)];
 
     fn battery(left: Option<u8>, right: Option<u8>) -> Icon {
-        Icon::Battery { left, right, thresholds: Thresholds::default(), layer: None }
+        Icon::Battery {
+            left,
+            right,
+            thresholds: Thresholds::default(),
+            layer: None,
+        }
     }
 
     /// The pixels as (x, y, RGBA).
-    fn pixels(image: &[u8], width: u32) -> impl Iterator<Item = (u32, u32, &[u8])> {
-        image.chunks_exact(4).zip(0..).map(move |(pixel, index)| (index % width, index / width, pixel))
+    fn pixels(image: &[u8], width: u32) -> impl Iterator<Item = (u32, u32, &[u8; 4])> {
+        let (rgba, _) = image.as_chunks::<4>();
+        rgba.iter()
+            .zip(0..)
+            .map(move |(pixel, index)| (index % width, index / width, pixel))
     }
 
     fn pixel(image: &[u8], width: u32, x: u32, y: u32) -> &[u8] {
@@ -227,7 +319,8 @@ mod tests {
     }
 
     fn blend(channel: u8, alpha: u8, background: u8) -> i32 {
-        let (channel, alpha, background) = (i32::from(channel), i32::from(alpha), i32::from(background));
+        let (channel, alpha, background) =
+            (i32::from(channel), i32::from(alpha), i32::from(background));
         (channel * alpha + background * (255 - alpha)) / 255
     }
 
@@ -238,7 +331,8 @@ mod tests {
             // Find daylight between an upper and a lower jaw, open all the way
             // toward the other claw. The two tips need not sit on a grid column.
             for right in [false, true] {
-                let alpha = |x, y| pixel(&image, width, if right { width - 1 - x } else { x }, y)[3];
+                let alpha =
+                    |x, y| pixel(&image, width, if right { width - 1 - x } else { x }, y)[3];
                 let open = (width / 5..width / 2).any(|x| {
                     (2..height * 2 / 3).any(|y| {
                         (x..width / 2).all(|s| alpha(s, y) < 64)
@@ -246,10 +340,17 @@ mod tests {
                             && (y + 1..height).any(|below| alpha(x, below) > 128)
                     })
                 });
-                assert!(open, "closed pincer on the {} at {width}x{height}", if right { "right" } else { "left" });
+                assert!(
+                    open,
+                    "closed pincer on the {} at {width}x{height}",
+                    if right { "right" } else { "left" }
+                );
             }
             for x in [width / 2 - 1, width / 2] {
-                assert!((0..height).all(|y| pixel(&image, width, x, y)[3] == 0), "body at {width}x{height}");
+                assert!(
+                    (0..height).all(|y| pixel(&image, width, x, y)[3] == 0),
+                    "body at {width}x{height}"
+                );
             }
         }
     }
@@ -257,10 +358,16 @@ mod tests {
     #[test]
     fn each_claw_has_contrast_on_light_and_dark_bars() {
         for (width, height) in SIZES {
-            for icon in [Icon::Offline, battery(None, None), battery(Some(100), Some(100))] {
+            for icon in [
+                Icon::Offline,
+                battery(None, None),
+                battery(Some(100), Some(100)),
+            ] {
                 let image = render(&icon, width, height);
                 for right in [false, true] {
-                    let side = || pixels(&image, width).filter(move |(x, _, _)| (*x >= width / 2) == right);
+                    let side = || {
+                        pixels(&image, width).filter(move |(x, _, _)| (*x >= width / 2) == right)
+                    };
                     assert!(
                         side().any(|(_, _, p)| blend(p[0], p[3], 236) < 176),
                         "missing dark keyline: {icon:?} at {width}x{height}"
@@ -283,7 +390,11 @@ mod tests {
             let low_right = render(&battery(Some(75), Some(25)), width, height);
             for (x, y, p) in pixels(&high_both, width) {
                 let unchanged = if x < width / 2 { &low_right } else { &low_left };
-                assert_eq!(p, pixel(unchanged, width, x, y), "the other reading changed this claw");
+                assert_eq!(
+                    p,
+                    pixel(unchanged, width, x, y),
+                    "the other reading changed this claw"
+                );
             }
 
             for (right, low) in [(false, &low_left), (true, &low_right)] {
@@ -291,11 +402,16 @@ mod tests {
                     let on_bar = |p: &[u8]| blend(p[0], p[3], background);
                     let mut has_charged_wrist = false;
                     let mut has_changing_palm = false;
-                    for (x, y, hi) in pixels(&high_both, width).filter(|(x, _, _)| (*x >= width / 2) == right) {
+                    for (x, y, hi) in
+                        pixels(&high_both, width).filter(|(x, _, _)| (*x >= width / 2) == right)
+                    {
                         let lo = pixel(low, width, x, y);
                         let delta = on_bar(hi) - on_bar(lo);
                         if y < height / 4 {
-                            assert!(delta.abs() < 10, "fill moved into a fingertip at {width}x{height}");
+                            assert!(
+                                delta.abs() < 10,
+                                "fill moved into a fingertip at {width}x{height}"
+                            );
                         }
                         if y >= height / 3 && y < height * 3 / 4 && delta > 40 {
                             has_changing_palm = true;
@@ -303,13 +419,17 @@ mod tests {
                         // A narrow wrist can include antialiased rim AND fill
                         // in the same pixel. Make sure the fill itself is visible.
                         let dry = pixel(&unfilled, width, x, y);
-                        if y >= height * 2 / 3 && on_bar(lo) > 230
+                        if y >= height * 2 / 3
+                            && on_bar(lo) > 230
                             && blend(lo[0], lo[3], 38) > blend(dry[0], dry[3], 38) + 80
                         {
                             has_charged_wrist = true;
                         }
                     }
-                    assert!(has_changing_palm && has_charged_wrist, "unreadable bottom-up fill at {width}x{height}");
+                    assert!(
+                        has_changing_palm && has_charged_wrist,
+                        "unreadable bottom-up fill at {width}x{height}"
+                    );
                 }
             }
         }
@@ -320,19 +440,35 @@ mod tests {
         for n in [16, 20, 21, 22, 23, 24, 32] {
             let full = render(&battery(Some(100), Some(100)), n, n);
             let mut bounds = (n, n, 0, 0);
-            for (x, y, _) in pixels(&full, n).filter(|(x, _, p)| *x < n / 2 && blend(p[0], p[3], 38) > 150) {
-                bounds = (bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
+            for (x, y, _) in
+                pixels(&full, n).filter(|(x, _, p)| *x < n / 2 && blend(p[0], p[3], 38) > 150)
+            {
+                bounds = (
+                    bounds.0.min(x),
+                    bounds.1.min(y),
+                    bounds.2.max(x),
+                    bounds.3.max(y),
+                );
             }
-            assert!(bounds.1 >= n / 10 && bounds.3 < n - n / 10, "lost vertical padding at {n}px");
+            assert!(
+                bounds.1 >= n / 10 && bounds.3 < n - n / 10,
+                "lost vertical padding at {n}px"
+            );
             let (w, h) = (bounds.2 + 1 - bounds.0, bounds.3 + 1 - bounds.1);
-            assert!(w * 2 > h && h * 5 > n * 3, "squeezed or undersized silhouette at {n}px");
+            assert!(
+                w * 2 > h && h * 5 > n * 3,
+                "squeezed or undersized silhouette at {n}px"
+            );
 
             let zero = render(&battery(Some(0), None), n, n);
             let low = render(&battery(Some(10), None), n, n);
-            assert!(pixels(&low, n).any(|(x, y, p)| {
-                let old = pixel(&zero, n, x, y);
-                x < n / 2 && y > n / 2 && blend(p[0], p[3], 38) > blend(old[0], old[3], 38) + 30
-            }), "10% charge disappeared into square canvas padding at {n}px");
+            assert!(
+                pixels(&low, n).any(|(x, y, p)| {
+                    let old = pixel(&zero, n, x, y);
+                    x < n / 2 && y > n / 2 && blend(p[0], p[3], 38) > blend(old[0], old[3], 38) + 30
+                }),
+                "10% charge disappeared into square canvas padding at {n}px"
+            );
         }
     }
 
@@ -373,20 +509,43 @@ mod tests {
         for (thresholds, cases) in [
             (
                 Thresholds::default(),
-                [(0, Ink::Red), (10, Ink::Red), (11, Ink::Yellow), (20, Ink::Yellow), (21, Ink::White)],
+                [
+                    (0, Ink::Red),
+                    (10, Ink::Red),
+                    (11, Ink::Yellow),
+                    (20, Ink::Yellow),
+                    (21, Ink::White),
+                ],
             ),
             (
                 Thresholds::new(35, 15).unwrap(),
-                [(14, Ink::Red), (15, Ink::Red), (16, Ink::Yellow), (35, Ink::Yellow), (36, Ink::White)],
+                [
+                    (14, Ink::Red),
+                    (15, Ink::Red),
+                    (16, Ink::Yellow),
+                    (35, Ink::Yellow),
+                    (36, Ink::White),
+                ],
             ),
             (
                 Thresholds::new(2, 0).unwrap(),
-                [(0, Ink::Red), (1, Ink::Yellow), (2, Ink::Yellow), (3, Ink::White), (100, Ink::White)],
+                [
+                    (0, Ink::Red),
+                    (1, Ink::Yellow),
+                    (2, Ink::Yellow),
+                    (3, Ink::White),
+                    (100, Ink::White),
+                ],
             ),
         ] {
             for (width, height) in SIZES {
                 for (percent, expected) in cases {
-                    let icon = Icon::Battery { left: Some(percent), right: Some(percent), thresholds, layer: None };
+                    let icon = Icon::Battery {
+                        left: Some(percent),
+                        right: Some(percent),
+                        thresholds,
+                        layer: None,
+                    };
                     let image = render(&icon, width, height);
                     for right in [false, true] {
                         let side = || {
@@ -394,8 +553,14 @@ mod tests {
                                 .filter(move |(x, _, _)| (*x >= width / 2) == right)
                                 .filter_map(|(_, _, p)| ink(p))
                         };
-                        assert!(side().any(|colour| colour == expected), "{percent}% at {width}x{height}: no {expected:?}");
-                        assert!(side().all(|colour| colour == expected), "{percent}% at {width}x{height}: wrong colour");
+                        assert!(
+                            side().any(|colour| colour == expected),
+                            "{percent}% at {width}x{height}: no {expected:?}"
+                        );
+                        assert!(
+                            side().all(|colour| colour == expected),
+                            "{percent}% at {width}x{height}: wrong colour"
+                        );
                     }
                 }
             }
@@ -413,8 +578,12 @@ mod tests {
             // Inside (not on the antialiased rim), zero has battery ink, but a
             // missing reading and either outline-only state have transparent palms.
             let hollow = pixels(&full, width).any(|(x, y, p)| {
-                x < width / 3 && y >= height / 2 && p[3] == 255
-                    && [&offline, &other, &unknown].iter().all(|img| pixel(img, width, x, y)[3] == 0)
+                x < width / 3
+                    && y >= height / 2
+                    && p[3] == 255
+                    && [&offline, &other, &unknown]
+                        .iter()
+                        .all(|img| pixel(img, width, x, y)[3] == 0)
                     && pixel(&flat, width, x, y)[3] > 0
                     && pixel(&flat, width, width - 1 - x, y)[3] == 0
             });
@@ -437,17 +606,24 @@ mod tests {
     /// pinning a badge's size or exact location.
     fn has_badge(image: &[u8], width: u32, height: u32, rows: [&str; 5]) -> bool {
         let columns = rows[0].len() as u32;
-        (1..=height / 7).filter(|scale| (columns + 2) * scale <= width).any(|scale| {
-            let x = (width - columns * scale) / 2;
-            (scale..=height - 6 * scale).any(|y| {
-                rows.iter().zip(0..).all(|(row, dy)| {
-                    row.bytes().zip(0..).all(|(bit, dx)| {
-                        let p = pixel(image, width, x + dx * scale, y + dy * scale);
-                        p[3] == 255 && if bit == b'#' { p[..3] == [255; 3] } else { p[..3].iter().all(|&v| v < 64) }
+        (1..=height / 7)
+            .filter(|scale| (columns + 2) * scale <= width)
+            .any(|scale| {
+                let x = (width - columns * scale) / 2;
+                (scale..=height - 6 * scale).any(|y| {
+                    rows.iter().zip(0..).all(|(row, dy)| {
+                        row.bytes().zip(0..).all(|(bit, dx)| {
+                            let p = pixel(image, width, x + dx * scale, y + dy * scale);
+                            p[3] == 255
+                                && if bit == b'#' {
+                                    p[..3] == [255; 3]
+                                } else {
+                                    p[..3].iter().all(|&v| v < 64)
+                                }
+                        })
                     })
                 })
             })
-        })
     }
 
     #[test]
@@ -456,10 +632,22 @@ mod tests {
             for (index, rows) in [
                 (0, ["###", "#.#", "#.#", "#.#", "###"]),
                 (12, [".#..###", "##....#", ".#..###", ".#..#..", "###.###"]),
-                (255, ["###.###.###", "..#.#...#..", "###.###.###", "#.....#...#", "###.###.###"]),
+                (
+                    255,
+                    [
+                        "###.###.###",
+                        "..#.#...#..",
+                        "###.###.###",
+                        "#.....#...#",
+                        "###.###.###",
+                    ],
+                ),
             ] {
                 let image = render(&Icon::OtherProfile(index), width, height);
-                assert!(has_badge(&image, width, height, rows), "missing {index} at {width}x{height}");
+                assert!(
+                    has_badge(&image, width, height, rows),
+                    "missing {index} at {width}x{height}"
+                );
             }
         }
     }
@@ -476,9 +664,20 @@ mod tests {
             let no_layer = render(&with_layer(None), width, height);
             assert_eq!(no_layer, render(&with_layer(Some(0)), width, height));
             let layer = render(&with_layer(Some(4)), width, height);
-            assert!(has_badge(&layer, width, height, ["#.#", "#.#", "###", "..#", "..#"]));
-            for (x, y, p) in pixels(&no_layer, width).filter(|(x, _, _)| *x < width / 6 || *x >= width - width / 6) {
-                assert_eq!(p, pixel(&layer, width, x, y), "layer hid a reading at {width}x{height}");
+            assert!(has_badge(
+                &layer,
+                width,
+                height,
+                ["#.#", "#.#", "###", "..#", "..#"]
+            ));
+            for (x, y, p) in pixels(&no_layer, width)
+                .filter(|(x, _, _)| *x < width / 6 || *x >= width - width / 6)
+            {
+                assert_eq!(
+                    p,
+                    pixel(&layer, width, x, y),
+                    "layer hid a reading at {width}x{height}"
+                );
             }
         }
     }
@@ -486,14 +685,21 @@ mod tests {
     #[test]
     fn minimum_size_still_shows_both_halves() {
         let bare = render(&battery(None, None), 8, 8);
-        for icon in [Icon::Offline, battery(Some(100), None), Icon::OtherProfile(255)] {
+        for icon in [
+            Icon::Offline,
+            battery(Some(100), None),
+            Icon::OtherProfile(255),
+        ] {
             let image = render(&icon, 8, 8);
             for right in [false, true] {
                 // The widest profile badge leaves a visible part of the real
                 // claw above it; a white digit alone isn't a visible claw.
-                assert!(pixels(&image, 8).any(|(x, y, p)| {
-                    (x >= 4) == right && y < 3 && p[3] > 32 && pixel(&bare, 8, x, y)[3] > 32
-                }), "{icon:?}");
+                assert!(
+                    pixels(&image, 8).any(|(x, y, p)| {
+                        (x >= 4) == right && y < 3 && p[3] > 32 && pixel(&bare, 8, x, y)[3] > 32
+                    }),
+                    "{icon:?}"
+                );
             }
         }
     }
