@@ -65,10 +65,13 @@ zmk-config/
     └── <keyboard>.keymap
 ```
 
-`<keyboard>` is the name your builds in `build.yaml` go by: the `shield:`, or
-the `board:` when the controller is built in, without `_left` or `_right`. A
-`.conf` with that name applies to both halves. If your repository has one
-`.conf` per half instead, edit the one of the central half.
+`<keyboard>` is the keyboard's own name in the builds of your `build.yaml`: its
+`shield:`, or the `board:` when the controller is built in, without `_left` or
+`_right`, without add-on shields and without what follows the board's name.
+`shield: cradio_left` and `shield: urchin_left nice_view_adapter nice_view_gem`
+give `cradio.conf` and `urchin.conf`; `board: adv360pro_left//zmk` gives
+`adv360pro.conf`. A `.conf` with that name applies to both halves. If your
+repository has one `.conf` per half instead, edit the one of the central half.
 
 #### Battery of both halves (stock ZMK)
 

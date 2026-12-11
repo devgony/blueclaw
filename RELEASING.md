@@ -65,6 +65,9 @@ yet.
   go on.
 - **The notes of a published version need a correction.** Edit the release on
   GitHub. Changing the file has no effect once the tag exists.
+- **A `vX.Y.Z` tag was pushed by hand.** Do not: the workflow tags the commit
+  it built, and a tag that already exists counts as that version being
+  released. Delete the tag and push the notes again.
 
 ## Rehearsal
 

@@ -38,18 +38,14 @@ jobs:
           elif [ ! -f "release-notes/v$version.md" ]; then
             echo "::notice::No release notes for v$version: nothing to release."
           else
-            # 2 says that there is no such tag; anything else but 0, that
-            # the question was not answered.
-            tagged=0
-            git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || tagged=$?
-            case $tagged in
-            0) echo "::notice::v$version is already released." ;;
-            2) publish=true ;;
-            *)
-              echo "::error::Cannot tell whether v$version is already tagged."
-              exit 1
-              ;;
-            esac
+            # Nothing is printed for a tag that does not exist; a lookup that
+            # fails, fails this step.
+            tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
+            if [ -z "$tagged" ]; then
+              publish=true
+            else
+              echo "::notice::v$version is already released."
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
@@ -126,6 +122,12 @@ jobs:
               ;;
             esac
           elif grep -q 'release not found' lookup.log; then
+            # There was no tag when this run was planned, and publishing
+            # creates it: one that is there now was pushed by hand meanwhile.
+            if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+              echo "::error::The tag $tag appeared while this run was building. Releases tag themselves: delete it and run this job again."
+              exit 1
+            fi
             gh release create "$tag" --draft --target "$GITHUB_SHA" --title "blueclaw $tag" --notes-file notes.md
           else
             cat lookup.log >&2
@@ -148,10 +150,20 @@ jobs:
       HAS_TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - name: Take the archive of a rehearsal from this run
+        if: env.RELEASED != 'true'
+        uses: actions/download-artifact@v8
         with:
           name: dist-macOS
           path: dist
+      - name: Take the archive of a release from where the cask points
+        if: env.RELEASED == 'true'
+        run: |
+          archive="blueclaw-$VERSION-macos-universal.zip"
+          mkdir dist
+          curl --fail --location --silent --show-error --retry 3 \
+            --output "dist/$archive" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/$archive"
       - name: Render the cask
         run: |
           packaging/cask.sh "$VERSION" "dist/blueclaw-$VERSION-macos-universal.zip" > blueclaw.rb

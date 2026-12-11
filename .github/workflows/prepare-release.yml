@@ -62,8 +62,9 @@ jobs:
             # An earlier run got this far and no further. Someone may have
             # written notes on its branch since: it is left as it is.
             git fetch --quiet origin "refs/heads/$branch"
-            prepared=$(git show "FETCH_HEAD:Cargo.toml")
-            if ! git cat-file -e "FETCH_HEAD:$notes" || ! grep -qx "version = \"$VERSION\"" <<<"$prepared"; then
+            manifest=$(git show FETCH_HEAD:Cargo.toml | sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p')
+            locked=$(git show FETCH_HEAD:Cargo.lock | grep -A1 '^name = "blueclaw"$' | tail -1)
+            if ! git cat-file -e "FETCH_HEAD:$notes" || [ "$manifest" != "$VERSION" ] || [ "$locked" != "version = \"$VERSION\"" ]; then
               echo "::error::$branch exists, but does not hold the release of v$VERSION. Delete it and run this again."
               exit 1
             fi
