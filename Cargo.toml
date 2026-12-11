@@ -2,7 +2,7 @@
 name = "blueclaw"
 # The latest release; 0.0.0 until the first one. Only the "Prepare release"
 # workflow changes it.
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 description = "Status dashboard for ZMK keyboards, especially split keyboards"
 license = "MIT"
