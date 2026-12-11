@@ -46,26 +46,22 @@ fn paint(colour: [u8; 3], alpha: u8) -> Paint<'static> {
     paint
 }
 
-/// One pincer, in a unit box with y pointing down. Walking up from the
-/// tapered wrist gives a broad palm, a long hooked finger, then the shorter
-/// opposing finger. The deep, curved opening survives at tray size.
-const PINCER: [[f32; 6]; 13] = [
-    // From the wrist, follow the outside of the palm up into the long finger.
-    [0.065, 0.990, 0.020, 0.953, 0.040, 0.905],
-    [0.065, 0.800, 0.000, 0.735, 0.020, 0.550],
-    [0.025, 0.335, 0.160, 0.172, 0.387, 0.075],
-    [0.565, 0.002, 0.810, 0.000, 0.918, 0.037],
-    // A pointed, downturned tip; the inside sweeps back to the hinge.
-    [0.944, 0.047, 0.962, 0.077, 0.961, 0.100],
-    [0.829, 0.071, 0.705, 0.121, 0.562, 0.226],
-    [0.429, 0.321, 0.327, 0.430, 0.314, 0.493],
-    // The shorter, opposing finger curves up and inward, leaving an open fork.
-    [0.305, 0.589, 0.378, 0.644, 0.490, 0.619],
-    [0.670, 0.592, 0.876, 0.478, 0.988, 0.413],
-    [0.977, 0.535, 0.932, 0.641, 0.842, 0.713],
-    [0.742, 0.803, 0.589, 0.815, 0.477, 0.860],
-    [0.396, 0.895, 0.363, 0.965, 0.296, 0.984],
-    [0.251, 0.998, 0.175, 0.991, 0.132, 0.984],
+/// One pincer in a unit box, y pointing down. The two round fingertips are
+/// separated by a scoop wide enough to stay open on a 16 px tray icon.
+const PINCER: [[f32; 6]; 11] = [
+    // From the heel of the palm around the taller, inward-leaning finger.
+    [0.20, 0.99, 0.03, 0.85, 0.02, 0.67],
+    [0.01, 0.52, 0.02, 0.41, 0.08, 0.30],
+    [0.16, 0.15, 0.31, 0.01, 0.51, 0.01],
+    [0.66, 0.01, 0.79, 0.06, 0.80, 0.14],
+    [0.81, 0.20, 0.75, 0.24, 0.66, 0.26],
+    // Back into the scoop and out over the shorter, pill-shaped thumb.
+    [0.53, 0.29, 0.43, 0.38, 0.43, 0.46],
+    [0.43, 0.53, 0.47, 0.58, 0.55, 0.58],
+    [0.65, 0.58, 0.70, 0.50, 0.79, 0.47],
+    [0.89, 0.44, 0.98, 0.48, 0.98, 0.57],
+    [0.98, 0.70, 0.88, 0.84, 0.76, 0.91],
+    [0.66, 0.97, 0.55, 0.99, 0.44, 0.99],
 ];
 
 /// `edge` is the outer edge of the icon; a negative `direction` mirrors the
@@ -75,7 +71,8 @@ fn claw_path(width: f32, height: f32, inset: f32, edge: f32, direction: f32) -> 
     let x = |x| edge + direction * (inset + inner_width * x);
     let y = |y| inset + inner_height * y;
     let mut path = PathBuilder::with_capacity(2 + PINCER.len(), 1 + 3 * PINCER.len());
-    path.move_to(x(0.132), y(0.984));
+    let [.., start_x, start_y] = PINCER[PINCER.len() - 1];
+    path.move_to(x(start_x), y(start_y));
     for [x1, y1, x2, y2, x3, y3] in PINCER {
         path.cubic_to(x(x1), y(y1), x(x2), y(y2), x(x3), y(y3));
     }
