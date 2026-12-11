@@ -11,6 +11,7 @@ use crate::config::Thresholds;
 /// Everything the tray icon shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    /// No keyboard is connected: the outlined claws, see-through.
     Offline,
     Battery {
         left: Option<u8>,
@@ -25,7 +26,8 @@ pub enum Icon {
 const WHITE: [u8; 3] = [255; 3];
 const YELLOW: [u8; 3] = [255, 215, 40];
 const RED: [u8; 3] = [255, 69, 58];
-const GRAY: [u8; 3] = [148; 3];
+/// How opaque the icon is while no keyboard is connected, out of 255.
+const OFFLINE_ALPHA: u16 = 128;
 const KEYLINE: [u8; 3] = [28; 3];
 // Just enough shade to distinguish the uncharged part from white on a light menu bar.
 const EMPTY_ALPHA: u8 = 36;
@@ -223,9 +225,9 @@ pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
         "a {width}x{height} icon has no room for two claws"
     );
     let mut pixmap = Pixmap::new(width, height).expect("the icon has an area");
-    let (charges, outline, badge) = match *icon {
-        Icon::Offline => ([None; 2], GRAY, None),
-        Icon::OtherProfile(index) => ([None; 2], WHITE, Some(Badge::Profile(index))),
+    let (charges, badge) = match *icon {
+        Icon::Offline => ([None; 2], None),
+        Icon::OtherProfile(index) => ([None; 2], Some(Badge::Profile(index))),
         Icon::Battery {
             left,
             right,
@@ -237,7 +239,6 @@ pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
             });
             (
                 charges,
-                WHITE,
                 layer.filter(|&number| number != 0).map(Badge::Layer),
             )
         }
@@ -256,7 +257,7 @@ pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
         .zip(charges)
     {
         let transform = Transform::from_row(sx, 0.0, 0.0, scale, tx, y);
-        let colour = charge.map_or(outline, |(_, colour)| colour);
+        let colour = charge.map_or(WHITE, |(_, colour)| colour);
         draw_claw(
             &mut pixmap,
             art,
@@ -280,6 +281,12 @@ pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
     }
     if let Some(badge) = badge {
         draw_badge(&mut pixmap, badge);
+    }
+    if *icon == Icon::Offline {
+        // The pixels are premultiplied: every channel gives up the same share.
+        for channel in pixmap.data_mut() {
+            *channel = (u16::from(*channel) * OFFLINE_ALPHA / 255) as u8;
+        }
     }
     pixmap.take_demultiplied()
 }
@@ -491,7 +498,7 @@ mod tests {
     #[test]
     fn small_windows_icons_keep_the_two_unit_gap_between_the_claws() {
         for n in [16, 20, 21, 22, 23] {
-            let hollow = render(&Icon::Offline, n, n);
+            let hollow = render(&battery(None, None), n, n);
             for (x, y, rgba) in pixels(&hollow, n) {
                 // Each claw gets 7/16 of the width. Where the edge falls
                 // inside a pixel, only the fraction outside the gap may be ink.
@@ -604,7 +611,8 @@ mod tests {
                     && pixel(&flat, width, width - 1 - x, y)[3] == 0
             });
             assert!(hollow, "no visible hollow palm at {width}x{height}");
-            // Outside the badge, only the disconnected icon has muted ink.
+            // Outside the badge, another profile shows the outlined claws as
+            // they are.
             let brightness = |image: &[u8]| {
                 pixels(image, width)
                     .filter(|(_, y, p)| *y < height / 2 && p[3] >= 128)
@@ -612,9 +620,32 @@ mod tests {
                     .max()
                     .unwrap()
             };
-            assert!(brightness(&other) > brightness(&offline) + 30);
             assert_eq!(brightness(&other), brightness(&unknown));
             assert!((0..height).all(|y| pixel(&offline, width, width / 2, y)[3] == 0));
+            // Without a keyboard they are the same ink, see-through: clearly
+            // less opaque, yet not gone.
+            for (x, y, faded) in pixels(&offline, width) {
+                let solid = pixel(&unknown, width, x, y);
+                let (faded_alpha, solid_alpha) = (u32::from(faded[3]), u32::from(solid[3]));
+                assert!(
+                    faded_alpha <= solid_alpha,
+                    "new ink at ({x},{y}) in {width}x{height}"
+                );
+                if solid_alpha >= 64 {
+                    assert!(
+                        faded_alpha * 4 <= solid_alpha * 3 && faded_alpha * 4 >= solid_alpha,
+                        "{faded_alpha} of {solid_alpha} at ({x},{y}) in {width}x{height}"
+                    );
+                }
+                if solid_alpha >= 128 {
+                    for channel in 0..3 {
+                        assert!(
+                            faded[channel].abs_diff(solid[channel]) <= 8,
+                            "another colour at ({x},{y}) in {width}x{height}"
+                        );
+                    }
+                }
+            }
         }
     }
 
