@@ -147,7 +147,7 @@ fn draw_claw(pixmap: &mut Pixmap, claw: Claw, frame: Frame, connected: bool) {
         mask.fill_path(&PathBuilder::from_rect(filled), FillRule::Winding, false, Transform::identity());
         Some(mask)
     });
-    // No mask when no row is filled: the rectangle is empty.
+    // With no row to fill the mask is blank and this draws nothing.
     if let Some(mask) = filled {
         pixmap.fill_path(&path, &paint(colour, 255), FillRule::Winding, Transform::identity(), Some(&mask));
     }
@@ -185,9 +185,13 @@ fn draw_layer(pixmap: &mut Pixmap, layer: u8) {
 }
 
 /// Draws `icon` as `width` x `height` pixels of straight (not premultiplied)
-/// RGBA, the claws side by side and as tall as the image. Neither side may be
-/// zero.
+/// RGBA, the claws side by side and as tall as the image.
+///
+/// # Panics
+///
+/// Panics if either side is under 8 pixels: that leaves no room for two claws.
 pub fn render(icon: &Icon, width: u32, height: u32) -> Vec<u8> {
+    assert!(width >= 8 && height >= 8, "a {width}x{height} icon has no room for two claws");
     let mut pixmap = Pixmap::new(width, height).expect("the icon has an area");
     // A gap of about an eighth of the width, widened by a pixel where that
     // makes both claws a whole number of pixels wide.
@@ -243,17 +247,34 @@ mod tests {
     }
 
     #[test]
-    fn the_claws_are_as_large_as_the_icon() {
-        for (width, height) in SIZES {
+    fn each_claw_is_as_large_as_the_icon_allows() {
+        // Width, height and the width of one claw.
+        for (width, height, claw_width) in [(16, 16, 7), (32, 32, 14), (58, 36, 25)] {
             let image = render(&icon(level(100), level(100)), width, height);
-            let inked: Vec<(u32, u32)> =
-                pixels(&image, width).filter(|(_, _, pixel)| pixel[3] >= 128).map(|(x, y, _)| (x, y)).collect();
-            let xs = || inked.iter().map(|&(x, _)| x);
-            let ys = || inked.iter().map(|&(_, y)| y);
-            assert_eq!((xs().min(), xs().max()), (Some(0), Some(width - 1)), "{width}x{height}");
-            assert_eq!((ys().min(), ys().max()), (Some(0), Some(height - 1)), "{width}x{height}");
-            // Nothing but the two claws: the column between them is empty.
-            assert!(pixels(&image, width).all(|(x, _, pixel)| x != width / 2 || pixel[3] == 0));
+            for (columns, side) in [(0..claw_width, "left"), (width - claw_width..width, "right")] {
+                let inked: Vec<(u32, u32)> = pixels(&image, width)
+                    .filter(|(x, _, pixel)| columns.contains(x) && pixel[3] >= 128)
+                    .map(|(x, y, _)| (x, y))
+                    .collect();
+                let xs = || inked.iter().map(|&(x, _)| x);
+                let ys = || inked.iter().map(|&(_, y)| y);
+                let at = format!("{side} claw at {width}x{height}");
+                assert_eq!((xs().min(), xs().max()), (Some(columns.start), Some(columns.end - 1)), "{at}");
+                assert_eq!((ys().min(), ys().max()), (Some(0), Some(height - 1)), "{at}");
+            }
+            // Nothing but the two claws: the columns between them are empty.
+            let between = claw_width..width - claw_width;
+            assert!(pixels(&image, width).all(|(x, _, pixel)| !between.contains(&x) || pixel[3] == 0));
+        }
+    }
+
+    #[test]
+    fn the_smallest_icon_still_has_two_claws() {
+        for claw in [level(100), Claw::Unknown] {
+            let image = render(&icon(claw, claw), 8, 8);
+            for right in [false, true] {
+                assert!(pixels(&image, 8).any(|(x, _, pixel)| (x >= 4) == right && pixel[3] > 0), "{claw:?}");
+            }
         }
     }
 

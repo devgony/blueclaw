@@ -85,7 +85,7 @@ flowchart LR
 src/main.rs     winit 루프, 트레이, 메뉴, 로그인 시 실행
 src/ble.rs      연결된 키보드 탐색, 잔량 읽기, notify 구독, probe 명령
 src/model.rs    BLE 이벤트, 설정, 기록에서 아이콘과 메뉴 내용을 만든다 (순수)
-src/icon.rs     render(icon, px) -> RGBA 순수 함수
+src/icon.rs     render(icon, width, height) -> RGBA 순수 함수
 src/battery.rs  보정, 남은 일수 추정, 충전 감지 (순수 함수)
 src/history.rs  잔량 기록 파일
 src/config.rs   키보드별 설정
