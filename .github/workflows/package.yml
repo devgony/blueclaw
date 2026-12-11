@@ -1,0 +1,109 @@
+name: Package
+
+# The release archives, built and then installed the way a user installs
+# them. CI and a release both go through this, so nothing is published that
+# did not install and start here.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Named, bash runs with pipefail; left to the default it does not.
+    shell: bash
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: Windows
+            os: windows-latest
+            targets: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@0.11.8
+      - name: Build the archive
+        run: packaging/dist.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  cask:
+    name: Install the Homebrew cask
+    needs: build
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-macOS
+          path: dist
+      - name: Install the cask of this build from a local tap
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          archive="$PWD/dist/blueclaw-$version-macos-universal.zip"
+          brew tap-new --no-git blueclaw/ci
+          cask="$(brew --repository blueclaw/ci)/Casks/blueclaw.rb"
+          mkdir -p "$(dirname "$cask")"
+          packaging/cask.sh "$version" "$archive" | sed "s|^  url .*|  url \"file://$archive\"|" > "$cask"
+          brew style "$cask"
+          brew install --cask blueclaw/ci/blueclaw
+      - name: The installed app opens
+        run: |
+          app=/Applications/blueclaw.app
+          attributes=$(xattr "$app")
+          if grep -q com.apple.quarantine <<<"$attributes"; then
+            echo "::error::the installed app is still quarantined"
+            exit 1
+          fi
+          codesign --verify --deep --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/blueclaw")" = "x86_64 arm64"
+          out=$("$app/Contents/MacOS/blueclaw" --help 2>&1 || true)
+          echo "$out"
+          grep -q '^blueclaw: usage:' <<<"$out"
+      - name: Uninstalling removes it
+        run: |
+          brew uninstall --cask blueclaw/ci/blueclaw
+          test ! -e /Applications/blueclaw.app
+
+  installer:
+    name: Run the Windows installer
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-Windows
+          path: dist
+      - name: Install silently
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*-setup.exe
+          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/S'
+          if (-not (Test-Path "$env:LOCALAPPDATA\blueclaw\blueclaw.exe")) {
+            throw "blueclaw.exe is not in $env:LOCALAPPDATA\blueclaw"
+          }
+      - name: The installed app opens
+        run: |
+          out=$("$LOCALAPPDATA/blueclaw/blueclaw.exe" --help 2>&1 || true)
+          echo "$out"
+          grep -q 'usage: blueclaw' <<<"$out"

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # ZMK's main branch moves under the firmware module: build against it weekly.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Named, bash runs with pipefail; left to the default it does not.
+    shell: bash
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  package:
+    uses: ./.github/workflows/package.yml
+
+  nix:
+    name: Nix flake
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - run: nix build --print-build-logs
+      - name: Run the app as far as its usage line
+        run: |
+          out=$(./result/bin/blueclaw --help 2>&1 || true)
+          echo "$out"
+          grep -q '^blueclaw: usage:' <<<"$out"
+          plutil -lint result/Applications/blueclaw.app/Contents/Info.plist
+
+  firmware:
+    name: Firmware module on ZMK main
+    # Builds what the README tells a keyboard owner to set up, with west
+    # fetching the module at this commit. West cannot fetch a fork's commit.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    container: zmkfirmware/zmk-build-arm:stable
+    env:
+      MODULE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch ZMK and the module
+        run: |
+          mkdir workspace
+          cp -r firmware/example/config workspace/config
+          sed -i "/name: blueclaw/,/revision:/s|revision: .*|revision: $MODULE_REVISION|" workspace/config/west.yml
+          grep -q "revision: $MODULE_REVISION" workspace/config/west.yml
+          cd workspace
+          west init -l config
+          west update --fetch-opt=--filter=tree:0
+          west zephyr-export
+          test "$(git -C blueclaw rev-parse HEAD)" = "$MODULE_REVISION"
+      - name: The central half carries the module
+        working-directory: workspace
+        run: |
+          west build -s zmk/app -d build/left -b nice_nano//zmk -- -DSHIELD=cradio_left -DZMK_CONFIG="$PWD/config"
+          grep -q '^CONFIG_ZMK_BLUECLAW=y' build/left/zephyr/.config
+          grep -q '^CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING=y' build/left/zephyr/.config
+          grep -q '^CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_PROXY=y' build/left/zephyr/.config
+          grep -q blueclaw_gatt build/left/build.ninja
+      - name: The peripheral half builds without it
+        working-directory: workspace
+        run: |
+          west build -s zmk/app -d build/right -b nice_nano//zmk -- -DSHIELD=cradio_right -DZMK_CONFIG="$PWD/config"
+          if grep -q blueclaw_gatt build/right/build.ninja; then
+            echo "::error::the peripheral half was built with the module"
+            exit 1
+          fi

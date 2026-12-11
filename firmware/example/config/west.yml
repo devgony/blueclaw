@@ -1,0 +1,18 @@
+# A zmk-config manifest with the blueclaw module added: the `devgony` remote
+# and the `blueclaw` project are the two additions to a stock one.
+manifest:
+  remotes:
+    - name: zmkfirmware
+      url-base: https://github.com/zmkfirmware
+    - name: devgony
+      url-base: https://github.com/devgony
+  projects:
+    - name: zmk
+      remote: zmkfirmware
+      revision: main
+      import: app/west.yml
+    - name: blueclaw
+      remote: devgony
+      revision: main
+  self:
+    path: config
