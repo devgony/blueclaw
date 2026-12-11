@@ -327,21 +327,30 @@ mod tests {
             let (w, h) = (bounds.2 + 1 - bounds.0, bounds.3 + 1 - bounds.1);
             assert!(w * 2 > h && h * 5 > n * 3, "squeezed or undersized silhouette at {n}px");
 
-            // At intermediate Windows scales the small master's central slot
-            // must still be clear, even with its wider hollow-state keyline.
-            if n < 24 {
-                let hollow = render(&Icon::Offline, n, n);
-                let slot = (7 * n).div_ceil(16);
-                assert!(pixels(&hollow, n).all(|(x, _, p)| x < slot || x >= n - slot || p[3] == 0),
-                    "claw fringe in the central slot at {n}px");
-            }
-
             let zero = render(&battery(Some(0), None), n, n);
             let low = render(&battery(Some(10), None), n, n);
             assert!(pixels(&low, n).any(|(x, y, p)| {
                 let old = pixel(&zero, n, x, y);
                 x < n / 2 && y > n / 2 && blend(p[0], p[3], 38) > blend(old[0], old[3], 38) + 30
             }), "10% charge disappeared into square canvas padding at {n}px");
+        }
+    }
+
+    #[test]
+    fn small_windows_icons_keep_the_two_unit_gap_between_the_claws() {
+        for n in [16, 20, 21, 22, 23] {
+            let hollow = render(&Icon::Offline, n, n);
+            for (x, y, rgba) in pixels(&hollow, n) {
+                // Each claw gets 7/16 of the width. Where the edge falls
+                // inside a pixel, only the fraction outside the gap may be ink.
+                let from_side = x.min(n - 1 - x);
+                let coverage = (7 * n).saturating_sub(16 * from_side).min(16);
+                let max_alpha = (255 * coverage).div_ceil(16);
+                assert!(
+                    u32::from(rgba[3]) <= max_alpha,
+                    "claw fringe in the centre gap at ({x},{y}) in a {n}px icon"
+                );
+            }
         }
     }
 
