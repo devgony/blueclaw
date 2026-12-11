@@ -1,21 +1,41 @@
 # Tasks for blueclaw: the tray app, and keyboard firmware built with its module.
-# `just` lists them. Settings are overridden per run (`just shield=corne_left
-# firmware`) or, for the two paths, with the environment variables named below.
+#
+# `just` lists them. A setting below is changed for one run on the command
+# line, before the recipe:
+#
+#   just shield=cradio_right firmware
+#   just shield="urchin_left nice_view_adapter nice_view_gem" firmware -DSNIPPET=studio-rpc-usb-uart -DCONFIG_ZMK_STUDIO=y
+#
+# What a shield gets in the config repository's build.yaml (a snippet,
+# cmake-args) has to be given here as well, as in the second line.
+
+# App recipes use sh (Git Bash on Windows); firmware recipes use macOS/Linux or WSL.
+set export
 
 # ZMK config repository of the keyboard to build firmware for.
 zmk_config := env("BLUECLAW_ZMK_CONFIG", "../zmk-urchin")
 # West workspace of the firmware builds. ZMK and Zephyr are fetched into it once.
 fw_dir := env("BLUECLAW_FW_DIR", home_directory() / ".cache/blueclaw-fw")
-# The half the computer connects to (the central one): the only half that takes the module.
+# The half to build. The module goes into the one the computer connects to (the central half).
 shield := "cradio_left"
 board := "nice_nano//zmk"
 # Where a nice!nano in bootloader mode is mounted on macOS.
 bootloader := "/Volumes/NICENANO"
 zmk_image := "zmkfirmware/zmk-build-arm:stable"
 
+# One last build per config checkout, board and full shield list (including add-ons).
+target_key := sha256(absolute_path(zmk_config) + "\n" + board + "\n" + shield)
+build_dir := "build" / (replace_regex(shield, '[^A-Za-z0-9_-]+', '_') + "-" + target_key)
+repo := justfile_directory()
+
 [private]
 default:
     @just --list --unsorted
+
+# Build the native release executable in target/release, without Docker.
+[group('app')]
+build:
+    cargo build --release --locked
 
 # Run the tray app from source.
 [group('app')]
@@ -25,7 +45,7 @@ run:
 # Print what the connected keyboards report, then watch them for SECONDS.
 [group('app')]
 probe seconds="10":
-    cargo run -- probe {{seconds}}
+    cargo run -- probe "$seconds"
 
 # Run the unit tests.
 [group('app')]
@@ -40,78 +60,105 @@ check-windows:
 # Draw every state of the tray icon, at every tray size, into one PNG.
 [group('app')]
 icons out="target/icons.png":
-    cargo run --example icons -- sheet {{out}}
+    cargo run --example icons -- sheet "$out"
 
 # Build the app to install (needs `cargo install cargo-packager --locked`).
 [group('app')]
-bundle:
-    cargo build --release
+bundle: build
     cargo packager --release {{ if os() == "macos" { "--formats app" } else { "" } }}
 
-# The firmware is built in ZMK's own build container, so Docker must be running.
-[private]
-docker:
-    @docker info > /dev/null 2>&1 || { echo "Docker is not running: start it, then run this again" >&2; exit 1; }
-
-# Fetch ZMK and Zephyr into the firmware workspace: once, and again to move to the latest ZMK.
+# Fetch dependencies from the keyboard's west manifest. Start Docker Desktop yourself if needed.
 [group('firmware')]
-firmware-setup: docker
+[unix]
+firmware-setup:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -f "{{zmk_config}}/config/west.yml" ] || { echo "no ZMK config repository at {{zmk_config}}: pass zmk_config=<path> or set BLUECLAW_ZMK_CONFIG" >&2; exit 1; }
-    config=$(cd "{{zmk_config}}" && pwd)
-    mkdir -p "{{fw_dir}}/config"
-    workspace=$(cd "{{fw_dir}}" && pwd)
-    # West takes the list of repositories to fetch from the keyboard's own manifest.
-    cp "$config/config/west.yml" "$workspace/config/west.yml"
-    docker run --rm -v "$workspace":/work -w /work {{zmk_image}} bash -ec '
+    [ -f "$zmk_config/config/west.yml" ] || { echo "no ZMK config repository at $zmk_config: pass zmk_config=<path> or set BLUECLAW_ZMK_CONFIG" >&2; exit 1; }
+    config=$(cd "$zmk_config" && pwd)
+    mkdir -p "$fw_dir/config"
+    workspace=$(cd "$fw_dir" && pwd)
+    docker run --rm -v "$workspace":/work -v "$config/config":/work/config:ro -w /work "$zmk_image" bash -ec '
         [ -d .west ] || west init -l config
+        rm -f .west/blueclaw-manifest.yml
+        [ "$(west config manifest.path)/$(west config manifest.file || echo west.yml)" = config/west.yml ] || { echo "not a BlueClaw firmware workspace: choose a separate fw_dir" >&2; exit 1; }
         west update --fetch-opt=--filter=tree:0
+        west manifest --resolve > .west/blueclaw-manifest.tmp
+        mv .west/blueclaw-manifest.tmp .west/blueclaw-manifest.yml
     '
 
-# Build the central half's firmware with the blueclaw module. CMAKE_ARGS are passed on, e.g. -DCONFIG_ZMK_USB_LOGGING=y.
+# Build a UF2 for `board` and `shield`; pass extra CMake settings as individual -DNAME=value arguments.
 [group('firmware')]
-firmware *cmake_args: docker
+[unix]
+[positional-arguments]
+firmware *cmake_args:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -d "{{fw_dir}}/.west" ] || { echo "no firmware workspace at {{fw_dir}}: run \`just firmware-setup\` first" >&2; exit 1; }
-    [ -d "{{zmk_config}}/config" ] || { echo "no ZMK config repository at {{zmk_config}}: pass zmk_config=<path> or set BLUECLAW_ZMK_CONFIG" >&2; exit 1; }
-    config=$(cd "{{zmk_config}}" && pwd)
-    workspace=$(cd "{{fw_dir}}" && pwd)
-    shield="{{shield}}"
-    out="build/${shield%% *}"
+    for arg in "$@"; do
+        if [[ ! $arg =~ ^-D([A-Za-z_][A-Za-z0-9_]*)(:[A-Za-z]+)?= ]]; then
+            echo "expected one -DNAME[:TYPE]=value per argument, got: $arg" >&2; exit 2
+        fi
+        case "${BASH_REMATCH[1]}" in
+            BOARD|SHIELD|ZMK_CONFIG|ZMK_EXTRA_MODULES|CONFIG_ZMK_BLUECLAW)
+                echo "target setting is fixed by the recipe: $arg (use board=, shield= or zmk_config= before firmware)" >&2; exit 2 ;;
+        esac
+    done
+    [ -f "$zmk_config/config/west.yml" ] || { echo "no ZMK config repository at $zmk_config: pass zmk_config=<path> or set BLUECLAW_ZMK_CONFIG" >&2; exit 1; }
+    [ -f "$fw_dir/.west/blueclaw-manifest.yml" ] || { echo "firmware workspace not ready at $fw_dir: run \`just firmware-setup\` first" >&2; exit 1; }
+    config=$(cd "$zmk_config" && pwd)
+    workspace=$(cd "$fw_dir" && pwd)
     # A config repository that is a Zephyr module itself (boards or code of its
     # own) is built in as one, as ZMK's GitHub workflow does.
     modules=/blueclaw
     if [ -f "$config/zephyr/module.yml" ]; then modules="/zmk-config;/blueclaw"; fi
     docker run --rm \
-        -v "$workspace":/work -v "$config":/zmk-config:ro -v "{{justfile_directory()}}":/blueclaw:ro -w /work \
-        -e BOARD="{{board}}" -e SHIELD="$shield" -e MODULES="$modules" -e OUT="$out" \
-        {{zmk_image}} bash -ec '
+        -v "$workspace":/work -v "$config/config":/work/config:ro -v "$config":/zmk-config:ro -v "$repo":/blueclaw:ro -w /work \
+        -e BOARD="$board" -e SHIELD="$shield" -e MODULES="$modules" -e OUT="$build_dir" \
+        "$zmk_image" bash -eo pipefail -c '
+            if [ "$(west manifest --path)" != /work/config/west.yml ] || ! west manifest --resolve | cmp -s .west/blueclaw-manifest.yml -; then
+                echo "firmware manifest changed: run \`just firmware-setup\` for this config" >&2; exit 1
+            fi
             west zephyr-export > /dev/null
-            west build -p -s zmk/app -d "$OUT" -b "$BOARD" -- \
+            west build -p -s zmk/app -d "$OUT" -b "$BOARD" -- "$@" \
                 "-DSHIELD=$SHIELD" -DZMK_CONFIG=/zmk-config/config "-DZMK_EXTRA_MODULES=$MODULES" \
-                -DCONFIG_ZMK_BLUECLAW=y "$@"
-        ' build {{cmake_args}}
-    echo "firmware: $workspace/$out/zephyr/zmk.uf2"
+                -DCONFIG_ZMK_BLUECLAW=y
+        ' build "$@"
+    options="$workspace/$build_dir/zephyr/.config"
+    if grep -q '^CONFIG_ZMK_SPLIT=y' "$options" && ! grep -q '^CONFIG_ZMK_SPLIT_ROLE_CENTRAL=y' "$options"; then
+        echo "note: $shield is a peripheral half, so the module is not in this firmware"
+    fi
+    image="$workspace/$build_dir/zephyr/zmk.uf2"
+    [ -s "$image" ] || { echo "this target did not produce a UF2 image" >&2; exit 1; }
+    printf 'firmware (%s, %s): %s\n' "$board" "$shield" "$image"
 
-# Copy the built firmware to a board in bootloader mode (double-tap its reset button).
+# Copy the last build of this target to its UF2 bootloader, after confirmation (macOS only).
 [group('firmware')]
 [macos]
-[confirm("Flash the board in bootloader mode? It must be the central half: the firmware of one half does not work on the other. [y/N]")]
 flash:
     #!/usr/bin/env bash
     set -euo pipefail
-    shield="{{shield}}"
-    firmware="{{fw_dir}}/build/${shield%% *}/zephyr/zmk.uf2"
-    [ -f "$firmware" ] || { echo "no firmware at $firmware: run \`just firmware\` first" >&2; exit 1; }
-    [ -f "{{bootloader}}/INFO_UF2.TXT" ] || { echo "no board in bootloader mode at {{bootloader}}" >&2; exit 1; }
-    # The board restarts the moment the last block arrives, which cp reports as
-    # an I/O error. What tells success is the volume going away.
-    cp "$firmware" "{{bootloader}}/" 2> /dev/null || true
-    for _ in $(seq 20); do
-        [ -d "{{bootloader}}" ] || { echo "flashed: the board restarted with the new firmware"; exit 0; }
-        sleep 0.5
-    done
-    echo "the board is still in bootloader mode: the firmware was not taken" >&2
-    exit 1
+    dir="$fw_dir/$build_dir/zephyr"
+    [ -s "$dir/zmk.uf2" ] || { echo "no UF2 for $board, $shield: run \`just firmware\` first" >&2; exit 1; }
+    image="$(cd "$dir" && pwd -P)/zmk.uf2"
+    cd "$bootloader" 2>/dev/null || { echo "no bootloader mounted at $bootloader" >&2; exit 1; }
+    destination=$(pwd -P)
+    check_destination() {
+        local mountpoint info
+        mountpoint=$(diskutil info -plist "$destination" | plutil -extract MountPoint raw -o - -) || return 1
+        [[ "$mountpoint" == "$destination" && -f INFO_UF2.TXT ]] || { echo "not a mounted UF2 bootloader: $destination" >&2; return 1; }
+        for info in "${destination%/*}"/*/INFO_UF2.TXT; do
+            [[ ! -f "$info" || "$info" -ef INFO_UF2.TXT ]] || { echo "more than one UF2 bootloader: leave only the intended half attached" >&2; return 1; }
+        done
+    }
+    check_destination
+    printf 'Image: %s\nTarget: %s, %s\nVolume: %s\n' "$image" "$board" "$shield" "$destination"
+    grep -E '^(Model|Board-ID):' INFO_UF2.TXT || true
+    read -r -p "Is this the physical half for $shield? Copy this image? [y/N] " answer || answer=
+    case "$answer" in y|Y|yes|YES) ;; *) echo "not flashed"; exit 1 ;; esac
+    check_destination
+    if cp "$image" ./; then
+        echo "UF2 copied. Verify the keyboard after it restarts."
+    else
+        status=$?
+        echo "UF2 copy returned an error; installation is unverified. Check the keyboard before retrying." >&2
+        exit "$status"
+    fi

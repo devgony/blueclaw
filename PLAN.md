@@ -133,6 +133,24 @@ ZMK가 보내는 값은 전압의 직선 환산이라 방전 끝 무렵에 실�
 - 앱은 출력 경로가 BLE이고 프로파일 번호가 `host_profile`과 같을 때만 "이 기기로 입력 중"으로 본다.
 - 앱은 모르는 형식 버전을 받으면 레이어와 프로파일 표시를 끄고 잔량만 보여준다.
 
+## 직접 빌드
+
+- **트레이 앱:** Rust와 `just`가 있으면 `just build`로 `target/release`에 실행 파일을 만든다. Windows에서는 Git Bash에서 실행한다. `cargo install cargo-packager --locked` 후 `just bundle`로 macOS `.app` 또는 Windows 설치 파일을 만든다. 앱 빌드·실행에는 Docker가 필요 없다.
+- **Ferris Sweep 왼쪽:** BlueClaw 옆에 정본 `zmk-urchin`을 둔다. Docker가 실행 중인 macOS 또는 Linux(Windows는 Linux용 Docker CLI가 있는 WSL)에서 다음을 실행한다.
+
+  ```sh
+  just firmware-setup  # 최초 1회, west 의존성을 바꾸거나 업데이트할 때
+  just firmware        # nice_nano//zmk + cradio_left. 완성된 UF2 경로를 출력한다.
+  ```
+
+- 다른 설정 저장소는 `BLUECLAW_ZMK_CONFIG`로 지정한다. 키맵·`.conf`만 바꿨다면 `just firmware`만 다시 실행한다. 오른쪽은 `just shield=cradio_right firmware`. Urchin 왼쪽은 정본의 디스플레이와 Studio 옵션까지 지정한다:
+
+  ```sh
+  just shield="urchin_left nice_view_adapter nice_view_gem" firmware -DSNIPPET=studio-rpc-usb-uart -DCONFIG_ZMK_STUDIO=y
+  ```
+
+- 빌드는 플래시하지 않는다. macOS에서 복사하려면 대상 반쪽 **하나만** 부트로더 모드로 연결하고 같은 설정으로 `just flash`를 실행한다. 이미지·보드·마운트 위치를 확인한 뒤에만 복사하며, 같은 설정/보드/실드로 다시 빌드하면 이전 이미지가 교체된다.
+
 ## 아이콘 규칙
 
 - 트레이 아이콘은 좌우 집게발 두 개뿐이다. 꽃게 몸통은 그리지 않는다. 몸통이 있으면 집게발이 작아져 잔량을 읽기 어렵다. 꽃게 전체 그림은 앱 아이콘에만 쓴다.
