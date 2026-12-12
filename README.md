@@ -1,12 +1,8 @@
-# blueclaw
+# Blueclaw: A status monitor for Bluetooth split keyboards.
 
-**Status dashboard for ZMK keyboards, especially split keyboards.**
-
-blueclaw lives in the macOS menu bar and the Windows system tray and draws your
-keyboard as a pair of crab claws. Each claw is one half of the keyboard and
-fills from the bottom with that half's battery. With the optional firmware
-module it also shows the active layer and the Bluetooth profile the keyboard is
-typing on.
+Check the battery level of each half of your ZMK keyboard, along with its
+active layer and Bluetooth profile, from the macOS menu bar or Windows system
+tray.
 
 <p>
   <img src="assets/readme/charged.png" width="148" alt="Two white claws: the left one almost full, the right one half full">
